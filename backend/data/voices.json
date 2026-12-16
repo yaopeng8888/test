@@ -1,0 +1,11 @@
+{
+  "narrator": {
+    "name": "旁白（示例音色）",
+    "ref_audio_path": "C:/Users/YOGA7P/Desktop/yp/dsh_work/projects/gpt-sovits/ref_synth.wav",
+    "prompt_text": "今天天气很好，我想去公园里散散步。",
+    "prompt_lang": "zh",
+    "text_lang": "zh",
+    "whisper_ref_audio_path": "",
+    "whisper_prompt_text": ""
+  }
+}
