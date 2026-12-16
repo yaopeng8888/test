@@ -13,7 +13,7 @@ Usage:
   python uvr5_pipeline.py <input_dir>
   python uvr5_pipeline.py <input_dir> --out <output_dir>
 """
-import os, sys, subprocess, shutil, argparse
+import os, sys, subprocess, shutil, argparse, glob
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GSV = HERE  # this script lives at GPT-SoVITS root
@@ -162,7 +162,8 @@ def main():
 
     # step 1: extract vocals from raw
     run_step(MODEL_1, inp, t1, args.py)
-    s1 = [f for f in glob.glob(os.path.join(t1, "*.wav"))]
+    s1 = [f for f in glob.glob(os.path.join(t1, "*.wav")) if "vocal" in os.path.basename(f).lower()
+          and "other" not in os.path.basename(f).lower()]
     if not s1:
         # bsroformer may write to a subfolder that matches instrument name
         s1 = [f for f in glob.glob(os.path.join(t1, "**", "*vocals*.wav"), recursive=True)]
@@ -176,13 +177,19 @@ def main():
     for f in s1:
         shutil.copy2(f, os.path.join(s1in, os.path.basename(f)))
 
-    # step 2 + step 3 run on the vocal-wav folder; skip if no model files
-    for model, src, dst in [(MODEL_2, s1in, t2), (MODEL_3, t2, t3)]:
-        if model == MODEL_2 and not os.path.isdir(os.path.join(GSV, "tools", "uvr5", "uvr5_weights", "onnx_dereverb_By_FoxJoy")):
-            print("skip dereverb: model missing")
-            shutil.copytree(src, dst, dirs_exist_ok=True)
-            continue
-        run_step(model, src, dst, args.py)
+    # step 2: dereverb (only vocals; output is <name>_main_vocal.wav)
+    run_step(MODEL_2, s1in, t2, args.py)
+    s2 = [f for f in glob.glob(os.path.join(t2, "*.wav")) if "main_vocal" in os.path.basename(f).lower()]
+    if not s2:
+        print("step2 produced no main_vocal wav; files:", os.listdir(t2) if os.path.isdir(t2) else "none")
+        sys.exit(3)
+    s2in = os.path.join(out, "_s2in")
+    os.makedirs(s2in, exist_ok=True)
+    for f in s2:
+        shutil.copy2(f, os.path.join(s2in, os.path.basename(f)))
+
+    # step 3: de-echo aggressive (only vocals)
+    run_step(MODEL_3, s2in, t3, args.py)
 
     # collect final vocal files from last successful step
     finals = pick_vocals(t3)

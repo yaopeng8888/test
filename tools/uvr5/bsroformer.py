@@ -214,6 +214,11 @@ class Roformer_Loader:
             print("Error message: {}".format(str(e)))
             return
 
+        # mono input: librosa.load(mono=False) returns 1D; the model needs 2 channels.
+        # Official WebUI avoids this by pre-converting to stereo with ffmpeg; do it here.
+        if mix.ndim == 1:
+            mix = np.stack([mix, mix])
+
         # in case if model only supports mono tracks
         isstereo = self.config["model"].get("stereo", True)
         if not isstereo and len(mix.shape) != 1:
