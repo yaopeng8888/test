@@ -1,0 +1,40 @@
+# GPT-SoVITS heavy assets (venv, weights, caches) are excluded.
+# Only source code and our integration scripts are archived.
+
+.venv/
+.mpl/
+__pycache__/
+*.pyc
+*.pyo
+
+# downloaded model weights (large)
+*.pth
+*.ckpt
+*.onnx
+*.bin
+*.safetensors
+
+# audio assets
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.m4a
+
+# archives / temp
+*.zip
+*.tar.gz
+*.cache
+output/
+_install/
+.uvr_step.py
+
+# keep our scripts and config explicit (negations)
+!uvr5_pipeline.py
+!serve.py
+!run_check.py
+!run_vram.py
+!ENV_REPORT.md
+!list_uvr.py
+!dl_uvr.py
+!test_uvr5.py

@@ -1,0 +1,21 @@
+{
+  "torch": "2.11.0+cu128",
+  "gpu": "NVIDIA GeForce RTX 5060 Laptop GPU",
+  "load_s": 1.9,
+  "vram_after_load_gb": 1.06,
+  "rss_mb": 4406,
+  "runs": [
+    {
+      "latency": 4.33,
+      "audio_s": 0.9,
+      "rtf": 4.81,
+      "peak_gb": 0.0
+    },
+    {
+      "latency": 2.41,
+      "audio_s": 3.24,
+      "rtf": 0.75,
+      "peak_gb": 0.0
+    }
+  ]
+}
