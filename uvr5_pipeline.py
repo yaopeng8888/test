@@ -1,44 +1,45 @@
 """UVR5 batch pipeline for GPT-SoVITS dataset prep.
 
-Pipeline (per the user's established workflow):
-  1) model_bs_roformer_ep_317_sdr_12.9755  -> extract vocals
-  2) onnx_dereverb_By_FoxJoy               -> remove reverb
-  3) VR-DeEchoAggressive                   -> remove echo aggressively
-  4) keep only the final vocal files, move to output/uvr5_opt/final
+Storage / naming layout per dataset (default root: output/uvr5_opt/):
 
-Each step runs in a SEPARATE process so the GPU model is fully unloaded between
-steps (official uvr() already calls torch.cuda.empty_cache() in finally).
+  <dataset>/
+    raw/                    original inputs, untouched copy
+    1_vocal/vocals/         bs_roformer: <name>_vocals.wav      <- kept
+    1_vocal/other/          bs_roformer: <name>_other.wav       <- kept for reference
+    2_dereverb/vocals/      onnx_dereverb: <name>_main_vocal.wav <- kept
+    2_dereverb/other/       onnx_dereverb: <name>_others.wav
+    3_deecho/vocals/        DeEchoAggressive: vocal_<name>_10.wav <- kept
+    3_deecho/other/         DeEchoAggressive: instrument_<name>_10.wav
+    final/                  clean vocal, canonical name: <original basename>.wav
+    meta.json               dataset, params, per-file chain
 
-Usage:
-  python uvr5_pipeline.py <input_dir>
-  python uvr5_pipeline.py <input_dir> --out <output_dir>
+Rules:
+  - Every step reads/writes only its own folder; outputs are split into
+    vocals/ (kept) and other/ (reference, not used downstream).
+  - Inputs to steps 2 and 3 are staged under _stage/ with the CANONICAL name
+    (<original basename>.wav), so model-added suffixes never accumulate.
+  - final/<name>.wav uses the original input basename — this is the stable key
+    that downstream slicing / labeling joins on.
+  - raw/ keeps a copy of the inputs so the chain can be re-run or audited.
+
+Run: python uvr5_pipeline.py <input_dir> [--name <dataset>] [--out <dir>]
 """
-import os, sys, subprocess, shutil, argparse, glob
+import os, sys, subprocess, shutil, argparse, glob, json, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-GSV = HERE  # this script lives at GPT-SoVITS root
+GSV = HERE
 
 MODEL_1 = "model_bs_roformer_ep_317_sdr_12.9755"
 MODEL_2 = "onnx_dereverb_By_FoxJoy"
 MODEL_3 = "VR-DeEchoAggressive"
 
 DEFAULT_OUT = os.path.join(GSV, "output", "uvr5_opt")
+AUDIO_EXTS = (".wav", ".mp3", ".flac", ".ogg", ".m4a")
 
-STEP_TMPL = r'''
-import os, sys
-sys.argv = ["webui", "cuda", "True", "0", "False"]
-sys.path.insert(0, r"{gsv}")
-sys.path.insert(0, r"{gsv}\tools\uvr5")
-os.chdir(r"{gsv}")
-from webui import uvr  # tools/uvr5/webui.py binds app on import; harmless
-# patch: importing tools/uvr5/webui launches gradio; we instead load uvr function lazily below
-'''
-
-# We do NOT import tools/uvr5/webui.py directly (it launches gradio on import).
-# Instead we re-implement the tiny dispatch that calls the official classes.
-
+# The step runner is generated once; it loads one official UVR5 model and runs
+# it over a folder in a separate process (frees VRAM between steps).
 RUNNER = r'''
-import os, sys, glob, argparse, traceback
+import os, sys, argparse
 GSV = r"{gsv}"
 sys.path.insert(0, GSV)
 sys.path.insert(0, os.path.join(GSV, "tools", "uvr5"))
@@ -46,7 +47,6 @@ os.chdir(GSV)
 import torch
 
 def clean_path(path_str):
-    # strip quotes/whitespace that Gradio sometimes wraps paths in
     return (path_str or "").strip().strip('"').strip("'")
 
 from bsroformer import Roformer_Loader
@@ -81,7 +81,6 @@ else:
     pre = cls(agg=agg, model_path=os.path.join(weight_root, model_name + ".pth"),
               device=device, is_half=is_half)
 
-import subprocess as _sp
 paths = [os.path.join(inp, n) for n in os.listdir(inp)]
 for p in paths:
     if not os.path.isfile(p):
@@ -94,6 +93,7 @@ for p in paths:
         st = info["streams"][0]
         if not (st.get("channels") == 2 and st.get("sample_rate") == "44100"):
             work = os.path.join(os.environ.get("TEMP", out), os.path.basename(p) + ".reformat.wav")
+            import subprocess as _sp
             _sp.run(['ffmpeg', '-i', p, '-vn', '-acodec', 'pcm_s16le', '-ac', '2', '-ar', '44100', work, '-y'],
                     stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, check=True)
     except Exception:
@@ -125,77 +125,173 @@ def run_step(model, inp, out, py):
         raise RuntimeError(f"step {model} failed with code {r.returncode}")
 
 
-def pick_vocals(folder):
-    """Keep only vocal files; drop instrument/other/reverb duplicates."""
-    keep = []
-    for f in sorted(glob.glob(os.path.join(folder, "*.wav"))):
-        b = os.path.basename(f).lower()
-        # bsroformer writes <name>_vocals.wav; dereverb writes vocal_<name>... ;
-        # DeEcho writes vocal_<name>... as vocal and instrument_... as ins.
-        if "vocal" in b and "instrument" not in b and "other" not in b:
-            keep.append(f)
-        elif b.endswith("_vocals.wav"):
-            keep.append(f)
-    return keep
+def base_of(name):
+    """Recover the original input basename from any UVR5 output name.
+
+    Handles chains like:
+      nv_test.wav -> nv_test_vocals.wav
+                  -> nv_test.wav_main_vocal.wav
+                  -> vocal_nv_test.wav_main_vocal.wav_10.wav
+    """
+    b = os.path.basename(name)
+    changed = True
+    while changed:
+        changed = False
+        for ext in AUDIO_EXTS:
+            if b.lower().endswith(ext):
+                b = b[: -len(ext)]
+                changed = True
+        for suf in ("_vocals", "_other", "_main_vocal", "_others", "_10"):
+            if b.lower().endswith(suf):
+                b = b[: -len(suf)]
+                changed = True
+        for pre in ("vocal_", "instrument_"):
+            if b.lower().startswith(pre):
+                b = b[len(pre):]
+                changed = True
+    return b or "unnamed"
+
+
+def list_audio(folder):
+    if not os.path.isdir(folder):
+        return []
+    return sorted(
+        f for f in glob.glob(os.path.join(folder, "*"))
+        if os.path.isfile(f) and f.lower().endswith(AUDIO_EXTS)
+    )
+
+
+def split_outputs(folder, is_vocal, vocals_dir, other_dir):
+    """Move step outputs into vocals/ and other/ subfolders; return vocal files."""
+    os.makedirs(vocals_dir, exist_ok=True)
+    os.makedirs(other_dir, exist_ok=True)
+    kept = []
+    for f in list_audio(folder):
+        dst_dir = vocals_dir if is_vocal(os.path.basename(f)) else other_dir
+        dst = os.path.join(dst_dir, os.path.basename(f))
+        if os.path.abspath(f) != os.path.abspath(dst):
+            shutil.move(f, dst)
+        if dst_dir == vocals_dir:
+            kept.append(dst)
+    return kept
+
+
+def stage(src_files, dst_dir):
+    """Copy files into dst_dir under the canonical name <original basename>.wav."""
+    if os.path.isdir(dst_dir):
+        shutil.rmtree(dst_dir)
+    os.makedirs(dst_dir, exist_ok=True)
+    out = []
+    for f in src_files:
+        dst = os.path.join(dst_dir, base_of(f) + ".wav")
+        shutil.copy2(f, dst)
+        out.append(dst)
+    return out
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("inp")
+    ap.add_argument("--name", default="", help="dataset name; default = input folder name")
     ap.add_argument("--out", default=DEFAULT_OUT)
     ap.add_argument("--py", default=os.path.join(GSV, ".venv", "Scripts", "python.exe"))
     args = ap.parse_args()
 
     inp = os.path.abspath(args.inp)
-    out = os.path.abspath(args.out)
-    final = os.path.join(out, "final")
-    os.makedirs(final, exist_ok=True)
-
     if not os.path.isdir(inp):
         print("input dir not found:", inp)
         sys.exit(1)
+    inputs = list_audio(inp)
+    if not inputs:
+        print("no audio files in", inp)
+        sys.exit(1)
+    ds = (args.name or os.path.basename(inp.rstrip("\\/"))).strip() or "dataset"
+    root = os.path.abspath(args.out)
+    dset = os.path.join(root, ds)
 
-    # three steps, each into its own temp folder, chained
-    t1 = os.path.join(out, "_step1_vocal")
-    t2 = os.path.join(out, "_step2_dereverb")
-    t3 = os.path.join(out, "_step3_deecho")
+    d_raw = os.path.join(dset, "raw")
+    d1 = os.path.join(dset, "1_vocal")
+    d2 = os.path.join(dset, "2_dereverb")
+    d3 = os.path.join(dset, "3_deecho")
+    d_stage = os.path.join(dset, "_stage")
+    d_final = os.path.join(dset, "final")
+    for d in (d_raw, d1, d2, d3, d_stage, d_final):
+        os.makedirs(d, exist_ok=True)
 
-    # step 1: extract vocals from raw
-    run_step(MODEL_1, inp, t1, args.py)
-    s1 = [f for f in glob.glob(os.path.join(t1, "*.wav")) if "vocal" in os.path.basename(f).lower()
-          and "other" not in os.path.basename(f).lower()]
-    if not s1:
-        # bsroformer may write to a subfolder that matches instrument name
-        s1 = [f for f in glob.glob(os.path.join(t1, "**", "*vocals*.wav"), recursive=True)]
-    if not s1:
-        print("step1 produced no vocal wav; files:", os.listdir(t1) if os.path.isdir(t1) else "none")
+    # untouched copy of inputs (audit / re-run)
+    for f in inputs:
+        shutil.copy2(f, os.path.join(d_raw, os.path.basename(f)))
+
+    # step 1: vocal extraction (raw -> 1_vocal)
+    run_step(MODEL_1, d_raw, d1, args.py)
+    v1 = split_outputs(
+        d1,
+        lambda b: "vocals" in b.lower() and "other" not in b.lower(),
+        os.path.join(d1, "vocals"),
+        os.path.join(d1, "other"),
+    )
+    if not v1:
+        print("step1 produced no *_vocals.wav in", d1)
         sys.exit(2)
 
-    # stage step1 vocals into a clean folder for step2
-    s1in = os.path.join(out, "_s1in")
-    os.makedirs(s1in, exist_ok=True)
-    for f in s1:
-        shutil.copy2(f, os.path.join(s1in, os.path.basename(f)))
-
-    # step 2: dereverb (only vocals; output is <name>_main_vocal.wav)
-    run_step(MODEL_2, s1in, t2, args.py)
-    s2 = [f for f in glob.glob(os.path.join(t2, "*.wav")) if "main_vocal" in os.path.basename(f).lower()]
-    if not s2:
-        print("step2 produced no main_vocal wav; files:", os.listdir(t2) if os.path.isdir(t2) else "none")
+    # step 2: dereverb (canonical-named 1_vocal -> 2_dereverb)
+    in2_dir = os.path.join(d_stage, "step2_in")
+    stage(v1, in2_dir)
+    run_step(MODEL_2, in2_dir, d2, args.py)
+    v2 = split_outputs(
+        d2,
+        lambda b: "main_vocal" in b.lower(),
+        os.path.join(d2, "vocals"),
+        os.path.join(d2, "other"),
+    )
+    if not v2:
+        print("step2 produced no *_main_vocal.wav in", d2)
         sys.exit(3)
-    s2in = os.path.join(out, "_s2in")
-    os.makedirs(s2in, exist_ok=True)
-    for f in s2:
-        shutil.copy2(f, os.path.join(s2in, os.path.basename(f)))
 
-    # step 3: de-echo aggressive (only vocals)
-    run_step(MODEL_3, s2in, t3, args.py)
+    # step 3: de-echo aggressive (canonical-named 2_dereverb -> 3_deecho)
+    in3_dir = os.path.join(d_stage, "step3_in")
+    stage(v2, in3_dir)
+    run_step(MODEL_3, in3_dir, d3, args.py)
+    v3 = split_outputs(
+        d3,
+        lambda b: b.lower().startswith("vocal_"),
+        os.path.join(d3, "vocals"),
+        os.path.join(d3, "other"),
+    )
+    if not v3:
+        print("step3 produced no vocal_*.wav in", d3)
+        sys.exit(4)
 
-    # collect final vocal files from last successful step
-    finals = pick_vocals(t3)
-    for f in finals:
-        shutil.copy2(f, os.path.join(final, os.path.basename(f)))
-    print(f"\nDONE: {len(finals)} vocal files -> {final}")
+    # final: canonical name = original basename
+    finals = []
+    for f in v3:
+        dst = os.path.join(d_final, base_of(f) + ".wav")
+        shutil.copy2(f, dst)
+        finals.append(dst)
+
+    meta = {
+        "dataset": ds,
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "models": {"1_vocal": MODEL_1, "2_dereverb": MODEL_2, "3_deecho": MODEL_3},
+        "agg": 10,
+        "format": "wav",
+        "inputs": [os.path.basename(f) for f in inputs],
+        "final": [os.path.basename(f) for f in finals],
+        "layout": {
+            "raw": "original inputs",
+            "1_vocal/vocals": "bs_roformer vocals (kept)",
+            "1_vocal/other": "bs_roformer non-vocal residual",
+            "2_dereverb/vocals": "dereverb main_vocal (kept)",
+            "2_dereverb/other": "dereverb others",
+            "3_deecho/vocals": "de-echo vocal (kept)",
+            "3_deecho/other": "de-echo instrument",
+            "final": "clean vocal, canonical name = original basename",
+        },
+    }
+    with open(os.path.join(dset, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+
+    print(f"\nDONE: {len(finals)} clean vocal files -> {d_final}")
     for f in finals:
         print("  ", os.path.basename(f))
 
