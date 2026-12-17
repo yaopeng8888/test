@@ -43,12 +43,18 @@ export default function PrepView() {
 
   async function runUvr5() {
     if (!selected) { setLog('请先选择数据集'); return }
+    const curDs = datasets.find((d) => d.name === selected)
+    const hasDownstream = curDs && (curDs.sliced > 0 || curDs.labeled)
+    const msg = hasDownstream
+      ? `重跑 UVR5 会重新处理 raw/ 里的全部素材，并清空现有的切分结果与标注。\n\n确定继续？`
+      : `UVR5 会处理 raw/ 里的全部 ${curDs?.raw ?? 0} 个素材。\n请确认素材已一次传完（分批上传后再跑 UVR5 会重跑全部）。\n\n继续？`
+    if (!window.confirm(msg)) return
     setBusy(true); setLog('UVR5 三步处理中（人声提取 → 去混响 → 去回声）…')
     try {
       const r = await req(`/datasets/${encodeURIComponent(selected)}/uvr5`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
       })
-      setLog(`UVR5 完成：${r.clean} 个 clean 人声 → ${r.clean_dir}`)
+      setLog(`UVR5 完成：${r.clean} 个 clean 人声 → ${r.clean_dir}（已清空旧切分/标注）`)
       void refresh()
     } catch (e: any) { setLog(`UVR5 失败：${e.message}`) } finally { setBusy(false) }
   }
@@ -146,6 +152,10 @@ export default function PrepView() {
           <div className="hint">
             UVR5 三步：人声提取（bs_roformer）→ 去混响（onnx_dereverb）→ 去回声（VR-DeEchoAggressive）。
             产物在 GSV 的 output/uvr5_opt/&lt;数据集&gt;/，清洗后的 clean 人声回到数据集目录。
+          </div>
+          <div className="hint">
+            <b>请把所有素材一次传完再点 UVR5。</b>重跑 UVR5 会重新处理 raw/ 的全部文件，
+            并清空现有的切分结果与标注（避免标注和音频错位）。
           </div>
           <div className="hint">
             切分默认参数（-40dB / 5s 最短 / 30s 最长）。非语言素材（叹气/气口）建议先别切太碎，后续会做专用参数。

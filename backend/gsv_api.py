@@ -186,6 +186,11 @@ class Uvr5Req(BaseModel):
 def uvr5_dataset(name: str):
     """Run the UVR5 chain (vocal extract -> dereverb -> de-echo) on dataset raw/.
 
+    The chain processes ALL files in raw/ every time it runs. Because the clean
+    vocals replace the previous ones, all downstream artifacts derived from the
+    old clean vocals (clean/, sliced/, asr/, label.list) are cleared after a
+    successful run — otherwise labels would point at stale audio.
+
     Outputs go to <GSV>/output/uvr5_opt/<name>/, and the clean vocals in
     final/ are copied back to <dataset>/clean/ for the next stage (slicing).
     """
@@ -209,14 +214,27 @@ def uvr5_dataset(name: str):
         raise HTTPException(500, f"UVR5 失败：{(run.stderr or run.stdout)[-800:]}")
 
     final_dir = out_root / name / "final"
+    finals = wavs_in(final_dir)
+    if not finals:
+        raise HTTPException(500, "UVR5 未产出 clean 人声文件")
+
+    # successful run -> invalidate everything derived from the previous clean set
+    for sub in ("sliced", "asr"):
+        d = base / sub
+        if d.exists():
+            shutil.rmtree(d)
+    label = base / "label.list"
+    if label.exists():
+        label.unlink()
     clean_dir = base / "clean"
+    if clean_dir.exists():
+        shutil.rmtree(clean_dir)
     clean_dir.mkdir(parents=True, exist_ok=True)
+
     cleaned = []
-    for f in wavs_in(final_dir):
+    for f in finals:
         shutil.copy2(f, clean_dir / f.name)
         cleaned.append(f.name)
-    if not cleaned:
-        raise HTTPException(500, "UVR5 未产出 clean 人声文件")
 
     return {
         "name": name,
@@ -224,6 +242,7 @@ def uvr5_dataset(name: str):
         "files": cleaned[:20],
         "clean_dir": str(clean_dir),
         "chain_dir": str(out_root / name),
+        "cleared": ["sliced", "asr", "label.list"],
     }
 
 
