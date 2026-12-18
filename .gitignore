@@ -38,3 +38,9 @@ _install/
 !list_uvr.py
 !dl_uvr.py
 !test_uvr5.py
+
+# model / build caches created by ASR + denoise tooling
+.cache/
+.modelscope/
+.tmp_wheels/
+pip-*/

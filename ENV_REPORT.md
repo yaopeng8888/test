@@ -59,6 +59,50 @@ torchaudio 2.11 的 `load()` 依赖 torchcodec。我们没装 torchcodec，而�
 
 `GPT_SoVITS/configs/tts_infer.yaml` 里所有 `device` 已改为 `cuda`、`is_half: true`。
 
+### 5. 切分 / 降噪 / ASR 的数据准备链路（2026-12-18 补）
+
+为 Voice Studio 的「工程准备」补齐了三个环节，全部复用官方算法/脚本：
+
+| 环节 | 实现 | 说明 |
+|---|---|---|
+| 切分 | `tools/run_slice.py` | 封装官方 `tools/slicer2.py`，只把解码换成 librosa/soundfile。原因：官方 `tools/slice_audio.py` 依赖 `tools/my_utils.py`（gradio + ffmpeg CLI），本机没有 ffmpeg 会直接失败 |
+| 降噪 | 官方 `tools/cmd-denoise.py` | FRCRN 语音增强模型，16 kHz 单声道；模型下载到 `tools/denoise-model/speech_frcrn_ans_cirm_16k/` |
+| ASR | 官方 `tools/asr/funasr_asr.py` | Fun-ASR-Nano 2512 + VAD，模型下载到 `tools/asr/models/` |
+
+**新增 Python 依赖**（funasr / modelscope 及其运行期依赖）：
+`funasr 1.4.29`、`modelscope 1.40.3`、`modelscope-hub`、`datasets 4.8.4`、`pyarrow 21.0.0`、
+`pandas 2.2.3`、`dill`、`multiprocess`、`xxhash`、`pytz`、`python-dateutil`、`six`、`tqdm`、
+`omegaconf`、`hydra-core`、`tiktoken`、`kaldiio`、`jamo`、`jaconv`、`umap-learn`、`rapidfuzz`、
+`torch_complex`、`tensorboardX`、`addict`、`cryptography`、`simplejson`、`sortedcontainers`、`attrs`、`einops`。
+> 注意：`pyarrow` 必须 ≥21（`datasets 4.8.4` 依赖 `pyarrow.json_`，15.x 没有）。
+
+**模型缓存**：Windows 上 `~/.cache/modelscope` 和 `~/.modelscope` 可能不可写。
+Voice Studio 后端启动子进程时统一设置：
+
+```
+MODELSCOPE_CACHE=<GSV>/.cache/modelscope
+MODELSCOPE_HOME=<GSV>/.modelscope
+HF_HOME=<GSV>/.cache/huggingface
+```
+
+手动跑官方脚本时也要设这两个环境变量，否则模型下载会报 `WinError 5`。
+
+**实测**：
+- 切分 9.6s 样本：语音预设 2 段，非语言预设 5 段（含 0.41s 轻声片段）
+- ASR 5 段耗时 114s（含首次模型加载），4 段有文字、1 段空文本（自动进 `nonlang.list`）
+- 降噪 5 段耗时 66s，输出 16 kHz 单声道
+
+**非语言切分预设**（`gsv_api.py` 的 `SLICE_PRESETS`）：
+
+| 参数 | 语音 | 非语言 |
+|---|---|---|
+| 静音阈值 | -34 dB | -50 dB |
+| 最短片段 | 4000 ms | 600 ms |
+| 最短停顿 | 300 ms | 150 ms |
+| 静音保留上限 | 500 ms | 150 ms |
+
+> 降噪慎用：官方降噪是语音增强模型，会削弱气口 / 叹气 / 耳语；UVR5 已做过混响/回声，非语言素材默认不要跑降噪。
+
 ## 怎么用
 
 **启动 HTTP 服务**（给 Voice Studio 用）：
