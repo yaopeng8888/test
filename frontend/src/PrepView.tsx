@@ -1,14 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import LabelEditor from './LabelEditor'
 
 type Dataset = {
   name: string; raw: number; clean: number; denoised: number; sliced: number
   labeled: boolean; nonlang: number; duration_hint: number
 }
 
+type UvrModel = { name: string; kind: string; path: string }
+
 type SliceParams = {
   threshold: number; min_length: number; min_interval: number; hop_size: number
   max_sil_kept: number; max_amp: number; alpha: number
 }
+
+type Tab = 'data' | 'uvr5' | 'slice' | 'denoise' | 'asr' | 'label'
 
 const SLICE_PRESETS: Record<'speech' | 'nonlang', SliceParams> = {
   speech: {
@@ -21,6 +26,15 @@ const SLICE_PRESETS: Record<'speech' | 'nonlang', SliceParams> = {
   },
 }
 
+const TABS: { id: Tab; label: string }[] = [
+  { id: 'data', label: '① 数据集' },
+  { id: 'uvr5', label: '② UVR5' },
+  { id: 'slice', label: '③ 切分' },
+  { id: 'denoise', label: '④ 降噪' },
+  { id: 'asr', label: '⑤ ASR' },
+  { id: 'label', label: '⑥ 文本标注' },
+]
+
 const API = '/api/gsv'
 
 async function req(path: string, init?: RequestInit) {
@@ -30,18 +44,31 @@ async function req(path: string, init?: RequestInit) {
   return data
 }
 
+function kindLabel(kind: string) {
+  if (kind === 'deecho') return '去延迟/去混响'
+  if (kind === 'dereverb') return '去混响'
+  return '人声分离'
+}
+
 export default function PrepView() {
   const [datasets, setDatasets] = useState<Dataset[]>([])
   const [name, setName] = useState('')
   const [log, setLog] = useState('')
   const [busy, setBusy] = useState(false)
   const [selected, setSelected] = useState<string | null>(null)
-  const [labelText, setLabelText] = useState('')
   const [cfg, setCfg] = useState<any>(null)
+  const [tab, setTab] = useState<Tab>('data')
   const [preset, setPreset] = useState<'speech' | 'nonlang'>('speech')
   const [params, setParams] = useState<SliceParams>(SLICE_PRESETS.speech)
   const [asrSource, setAsrSource] = useState<'sliced' | 'denoised'>('sliced')
+  const [asrLang, setAsrLang] = useState('zh')
+  const [uvrModels, setUvrModels] = useState<UvrModel[]>([])
+  const [uvrModel, setUvrModel] = useState('')
+  const [uvrSource, setUvrSource] = useState<'raw' | 'clean'>('raw')
+  const [importPath, setImportPath] = useState('')
+  const [dragOver, setDragOver] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
+  const folderRef = useRef<HTMLInputElement>(null)
 
   const refresh = useCallback(async () => {
     try {
@@ -52,47 +79,72 @@ export default function PrepView() {
 
   useEffect(() => { void refresh() }, [refresh])
 
+  useEffect(() => {
+    req('/uvr5/models').then((r) => {
+      setUvrModels(r.models || [])
+      setUvrModel((prev) => prev || r.models?.[0]?.name || '')
+    }).catch((e: any) => setLog(e.message))
+  }, [])
+
   function choosePreset(p: 'speech' | 'nonlang') {
-    setPreset(p)
-    setParams(SLICE_PRESETS[p])
+    setPreset(p); setParams(SLICE_PRESETS[p])
   }
 
   function setParam(k: keyof SliceParams, v: number) {
     setParams((prev) => ({ ...prev, [k]: Number.isFinite(v) ? v : 0 }))
   }
 
-  async function upload(files: FileList | null) {
-    if (!files || !files.length || !name.trim()) { setLog('请先填数据集名称并选择音频'); return }
+  async function upload(files: FileList | File[] | null) {
+    const target = name.trim() || selected || ''
+    if (!files || !files.length || !target) { setLog('请先填数据集名称并选择音频'); return }
     setBusy(true); setLog(`上传 ${files.length} 个文件…`)
     try {
       const fd = new FormData()
       for (const f of Array.from(files)) fd.append('files', f)
-      const r = await req(`/datasets/${encodeURIComponent(name.trim())}/upload`, { method: 'POST', body: fd })
-      setLog(`已上传 ${r.count} 个文件`); setSelected(name.trim()); void refresh()
+      const r = await req(`/datasets/${encodeURIComponent(target)}/upload`, { method: 'POST', body: fd })
+      setLog(`已上传 ${r.count} 个文件`); setName(target); setSelected(target); void refresh()
     } catch (e: any) { setLog(`上传失败：${e.message}`) } finally { setBusy(false) }
   }
 
-  async function runUvr5() {
+  async function importFolder() {
+    const target = name.trim() || selected || ''
+    if (!target) { setLog('请先填数据集名称'); return }
+    if (!importPath.trim()) { setLog('请填写本机文件夹路径'); return }
+    setBusy(true); setLog(`从 ${importPath} 导入…`)
+    try {
+      const r = await req(`/datasets/${encodeURIComponent(target)}/import`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: importPath }),
+      })
+      setLog(`已导入 ${r.count} 个文件`); setName(target); setSelected(target); void refresh()
+    } catch (e: any) { setLog(`导入失败：${e.message}`) } finally { setBusy(false) }
+  }
+
+  function onDrop(e: React.DragEvent) {
+    e.preventDefault(); setDragOver(false)
+    if (e.dataTransfer.files?.length) void upload(e.dataTransfer.files)
+  }
+
+  async function runUvr5(single: boolean) {
     if (!selected) { setLog('请先选择数据集'); return }
-    const curDs = datasets.find((d) => d.name === selected)
-    const hasDownstream = curDs && (curDs.sliced > 0 || curDs.labeled)
-    const msg = hasDownstream
-      ? `重跑 UVR5 会重新处理 raw/ 里的全部素材，并清空现有的切分结果与标注。\n\n确定继续？`
-      : `UVR5 会处理 raw/ 里的全部 ${curDs?.raw ?? 0} 个素材。\n请确认素材已一次传完（分批上传后再跑 UVR5 会重跑全部）。\n\n继续？`
-    if (!window.confirm(msg)) return
-    setBusy(true); setLog('UVR5 三步处理中（人声提取 → 去混响 → 去回声）…')
+    if (single && !uvrModel) { setLog('请选择 UVR5 模型'); return }
+    const what = single ? `模型 ${uvrModel}（输入 ${uvrSource}/）` : '一键推荐三步（人声 → 去混响 → 去回声）'
+    if (!window.confirm(`${what}\n会重新生成 clean 人声，并清空切分/降噪/ASR/标注。\n\n继续？`)) return
+    setBusy(true); setLog(`UVR5 处理中：${what}…`)
     try {
       const r = await req(`/datasets/${encodeURIComponent(selected)}/uvr5`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(single ? { model: uvrModel, source: uvrSource } : {}),
       })
-      setLog(`UVR5 完成：${r.clean} 个 clean 人声 → ${r.clean_dir}（已清空旧切分/标注）`)
+      setLog(`UVR5 完成：${r.clean} 个 clean 人声 → ${r.clean_dir}（已清空下游产物）`)
       void refresh()
     } catch (e: any) { setLog(`UVR5 失败：${e.message}`) } finally { setBusy(false) }
   }
 
   async function runSlice() {
     if (!selected) { setLog('请先选择数据集'); return }
-    setBusy(true); setLog(`切分中（${preset === 'nonlang' ? '非语言' : '语音'}预设，调用官方 slice_audio.py）…`)
+    if (!window.confirm('切分会清空现有的切分/降噪/ASR/标注。继续？')) return
+    setBusy(true); setLog(`切分中（${preset === 'nonlang' ? '非语言' : '语音'}预设）…`)
     try {
       const r = await req(`/datasets/${encodeURIComponent(selected)}/slice`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -105,12 +157,8 @@ export default function PrepView() {
 
   async function runDenoise() {
     if (!selected) { setLog('请先选择数据集'); return }
-    const ok = window.confirm(
-      '降噪使用官方 16k 语音增强模型，输出 16k 单声道；\n' +
-      '对气口、叹气、耳语这类非语言声音可能明显削弱。\n' +
-      '重跑降噪会清空现有 ASR 结果与标注。\n\n继续？')
-    if (!ok) return
-    setBusy(true); setLog('降噪中（调用官方 cmd-denoise.py）…')
+    if (!window.confirm('降噪使用官方 16k 语音增强模型，输出 16k 单声道；对气口、叹气、耳语可能明显削弱。\n重跑降噪会清空现有 ASR 结果与标注。\n\n继续？')) return
+    setBusy(true); setLog('降噪中…')
     try {
       const r = await req(`/datasets/${encodeURIComponent(selected)}/denoise`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
@@ -122,33 +170,15 @@ export default function PrepView() {
 
   async function runAsr() {
     if (!selected) { setLog('请先选择数据集'); return }
-    setBusy(true); setLog(`ASR 打标中（输入 ${asrSource}/，调用官方 funasr_asr.py；首次会下载模型）…`)
+    setBusy(true); setLog(`ASR 打标中（输入 ${asrSource}/，语言 ${asrLang}）…`)
     try {
       const r = await req(`/datasets/${encodeURIComponent(selected)}/asr`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ source: asrSource }),
+        body: JSON.stringify({ source: asrSource, lang: asrLang }),
       })
-      setLabelText((await req(`/datasets/${encodeURIComponent(selected)}/label`)).content)
       setLog(`ASR 完成：${r.lines} 行文字标注，${r.nonlang} 条空文本记入 nonlang.list`)
       void refresh()
     } catch (e: any) { setLog(`ASR 失败：${e.message}`) } finally { setBusy(false) }
-  }
-
-  async function openLabel(ds: string) {
-    setSelected(ds)
-    try { setLabelText((await req(`/datasets/${encodeURIComponent(ds)}/label`)).content) }
-    catch { setLabelText('') }
-  }
-
-  async function saveLabel() {
-    if (!selected) return
-    try {
-      const r = await req(`/datasets/${encodeURIComponent(selected)}/label`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ content: labelText }),
-      })
-      setLog(`标注已保存：${r.lines} 行`); void refresh()
-    } catch (e: any) { setLog(`保存失败：${e.message}`) }
   }
 
   const cur = datasets.find((d) => d.name === selected)
@@ -158,52 +188,110 @@ export default function PrepView() {
       <div className="page-head">
         <div>
           <h2>工程准备 · 数据集</h2>
-          <p className="sub">UVR5 清洗 → 切分 → 降噪（可选）→ ASR 打标；底层调用 GPT-SoVITS 官方脚本。</p>
+          <p className="sub">数据集 → UVR5 → 切分 → 降噪（可选）→ ASR → 逐句文本标注</p>
         </div>
-        <div className={`cfg-badge ${cfg?.configured ? 'ok' : 'warn'}`}>
-          {cfg?.configured ? 'GSV 已配置' : 'GSV 未配置（去「设置」填写根目录）'}
+        <div className="row" style={{ margin: 0 }}>
+          <select value={selected ?? ''} onChange={(e) => setSelected(e.target.value || null)}>
+            <option value="">选择数据集…</option>
+            {datasets.map((d) => <option key={d.name} value={d.name}>{d.name}</option>)}
+          </select>
+          <div className={`cfg-badge ${cfg?.configured ? 'ok' : 'warn'}`}>
+            {cfg?.configured ? 'GSV 已配置' : 'GSV 未配置（去「设置」填写根目录）'}
+          </div>
         </div>
       </div>
 
-      <div className="prep-grid">
-        <div className="card">
-          <div className="card-title">新建数据集 / 上传素材</div>
-          <input className="full" placeholder="数据集名称（如：旁白-常态）" value={name} onChange={(e) => setName(e.target.value)} />
-          <input ref={fileRef} type="file" accept="audio/*" multiple hidden
-            onChange={(e) => void upload(e.target.files)} />
-          <button className="primary" disabled={busy} onClick={() => fileRef.current?.click()}>
-            选择音频并上传
+      <div className="tabs">
+        {TABS.map((t) => (
+          <button key={t.id} className={`tab ${tab === t.id ? 'active' : ''}`} onClick={() => setTab(t.id)}>
+            {t.label}
           </button>
-          <div className="hint">支持 wav/mp3/flac/ogg/m4a；单段建议 1-3 分钟、干净人声。</div>
-        </div>
+        ))}
+      </div>
 
-        <div className="card">
-          <div className="card-title">数据集列表</div>
-          {datasets.map((d) => (
-            <div key={d.name} className={`ds-row ${selected === d.name ? 'sel' : ''}`} onClick={() => void openLabel(d.name)}>
-              <div className="ds-name">{d.name}</div>
-              <div className="ds-stat">
-                原始 {d.raw} · 清洗 {d.clean} · 切分 {d.sliced} · 降噪 {d.denoised} · 非语言 {d.nonlang} · {d.labeled ? '已标注' : '未标注'}
-              </div>
+      {tab === 'data' && (
+        <div className="prep-grid">
+          <div className="card">
+            <div className="card-title">新建数据集 / 上传素材</div>
+            <input className="full" placeholder="数据集名称（如：旁白-常态）" value={name} onChange={(e) => setName(e.target.value)} />
+            <div className={`dropzone ${dragOver ? 'over' : ''}`}
+              onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={onDrop}>
+              把音频文件或文件夹拖到这里
             </div>
-          ))}
-          {!datasets.length && <div className="hint">还没有数据集，先上传素材</div>}
-        </div>
-
-        <div className="card">
-          <div className="card-title">处理流水线</div>
-          <div className="pipeline">
-            <button disabled={busy || !selected} onClick={() => void runUvr5()}>① UVR5 清洗</button>
-            <span className="arrow">→</span>
-            <button disabled={busy || !selected} onClick={() => void runSlice()}>② 切分</button>
-            <span className="arrow">→</span>
-            <button disabled={busy || !selected} onClick={() => void runDenoise()}>③ 降噪（可选）</button>
-            <span className="arrow">→</span>
-            <button disabled={busy || !selected} onClick={() => void runAsr()}>④ ASR 打标</button>
-            <span className="arrow">→</span>
-            <button disabled={!selected} onClick={() => setViewTrain()}>⑤ 去训练</button>
+            <div className="row">
+              <button disabled={busy} onClick={() => fileRef.current?.click()}>选择音频文件</button>
+              <button disabled={busy} onClick={() => folderRef.current?.click()}>选择文件夹</button>
+            </div>
+            <input ref={fileRef} type="file" accept="audio/*" multiple hidden
+              onChange={(e) => void upload(e.target.files)} />
+            <input ref={folderRef} type="file" hidden
+              {...({ webkitdirectory: '', directory: '', multiple: true } as any)}
+              onChange={(e) => void upload(e.target.files)} />
+            <div className="row">
+              <input className="full" placeholder="或粘贴本机文件夹路径，如 G:\\素材\\旁白"
+                value={importPath} onChange={(e) => setImportPath(e.target.value)} />
+              <button disabled={busy} onClick={() => void importFolder()}>从路径导入</button>
+            </div>
+            <div className="hint">支持 wav/mp3/flac/ogg/m4a；单段建议 1-3 分钟、干净人声。</div>
           </div>
 
+          <div className="card">
+            <div className="card-title">数据集列表</div>
+            {datasets.map((d) => (
+              <div key={d.name} className={`ds-row ${selected === d.name ? 'sel' : ''}`}
+                onClick={() => { setSelected(d.name); setName(d.name) }}>
+                <div className="ds-name">{d.name}</div>
+                <div className="ds-stat">
+                  原始 {d.raw} · 清洗 {d.clean} · 切分 {d.sliced} · 降噪 {d.denoised} · 非语言 {d.nonlang} · {d.labeled ? '已标注' : '未标注'}
+                </div>
+              </div>
+            ))}
+            {!datasets.length && <div className="hint">还没有数据集，先上传素材</div>}
+          </div>
+        </div>
+      )}
+
+      {tab === 'uvr5' && (
+        <div className="card">
+          <div className="card-title">UVR5 · 人声分离 / 去混响 / 去延迟</div>
+          <div className="row">
+            <label>模型</label>
+            <select value={uvrModel} onChange={(e) => setUvrModel(e.target.value)}>
+              {uvrModels.map((m) => (
+                <option key={m.name} value={m.name}>{m.name}（{kindLabel(m.kind)}）</option>
+              ))}
+            </select>
+            <label>输入</label>
+            <select value={uvrSource} onChange={(e) => setUvrSource(e.target.value as 'raw' | 'clean')}>
+              <option value="raw">raw/ 原始素材</option>
+              <option value="clean">clean/ 当前人声</option>
+            </select>
+          </div>
+          <div className="row">
+            <button className="primary" style={{ width: 'auto', marginTop: 0 }} disabled={busy || !selected}
+              onClick={() => void runUvr5(true)}>运行所选模型</button>
+            <button disabled={busy || !selected} onClick={() => void runUvr5(false)}>一键推荐三步</button>
+            <span className="hint" style={{ margin: 0 }}>
+              当前 clean：{cur?.clean ?? 0} 个
+            </span>
+          </div>
+          <div className="hint">
+            与官方 UVR5 页面一致：先选模型，再选输入。推荐流程是「人声分离 → 去混响 → 去延迟」，
+            单模型模式可以逐步手动跑：raw → 人声 → 去混响 → 去延迟，每一步结果都可作为下一步输入。
+            模型权重目录：<code>tools/uvr5/uvr5_weights/</code>。
+          </div>
+          <div className="hint">
+            去混响/去延迟会清空切分、降噪、ASR 与标注；人声分离后请重新切分。
+          </div>
+          <pre className="log-box tall">{log}</pre>
+        </div>
+      )}
+
+      {tab === 'slice' && (
+        <div className="card">
+          <div className="card-title">切分 · 官方 slicer2（soundfile 解码）</div>
           <div className="param-row">
             <label className="param-label">切分预设</label>
             <select value={preset} onChange={(e) => choosePreset(e.target.value as 'speech' | 'nonlang')}>
@@ -220,53 +308,65 @@ export default function PrepView() {
             <label>归一化上限<input type="number" step="0.05" value={params.max_amp} onChange={(e) => setParam('max_amp', Number(e.target.value))} /></label>
             <label>原动态混合 alpha<input type="number" step="0.05" value={params.alpha} onChange={(e) => setParam('alpha', Number(e.target.value))} /></label>
           </div>
+          <div className="row">
+            <button className="primary" style={{ width: 'auto', marginTop: 0 }} disabled={busy || !selected}
+              onClick={() => void runSlice()}>开始切分</button>
+            <span className="hint" style={{ margin: 0 }}>输入：{cur && cur.clean > 0 ? 'clean/（UVR5 结果）' : 'raw/（未做 UVR5）'}</span>
+          </div>
+          <div className="hint">
+            <b>非语言预设</b>：更低的静音阈值（-50dB）、更短的最短片段（600ms）、更短的停顿判定（150ms）
+            和更少的静音填充（150ms），避免把轻柔的气口当静音切掉或并进长句。
+          </div>
+          <pre className="log-box">{log}</pre>
+        </div>
+      )}
 
-          <div className="param-row">
-            <label className="param-label">ASR 输入</label>
+      {tab === 'denoise' && (
+        <div className="card">
+          <div className="card-title">降噪 · 官方 cmd-denoise（可选）</div>
+          <div className="row">
+            <button className="primary" style={{ width: 'auto', marginTop: 0 }} disabled={busy || !selected}
+              onClick={() => void runDenoise()}>开始降噪</button>
+            <span className="hint" style={{ margin: 0 }}>输入：sliced/ → 输出：denoised/</span>
+          </div>
+          <div className="hint">
+            官方降噪是 16k 语音增强模型，会削弱气口 / 叹气 / 耳语。UVR5 已经做过去混响和去回声，
+            非语言素材建议跳过降噪；若只用降噪结果打标，训练仍可用 sliced/。
+          </div>
+          <pre className="log-box">{log}</pre>
+        </div>
+      )}
+
+      {tab === 'asr' && (
+        <div className="card">
+          <div className="card-title">ASR 打标 · 官方 funasr_asr</div>
+          <div className="row">
+            <label>输入</label>
             <select value={asrSource} onChange={(e) => setAsrSource(e.target.value as 'sliced' | 'denoised')}>
               <option value="sliced">切分结果 sliced/</option>
               <option value="denoised">降噪结果 denoised/</option>
             </select>
-          </div>
-
-          <div className="hint">
-            UVR5 三步：人声提取（bs_roformer）→ 去混响（onnx_dereverb）→ 去回声（VR-DeEchoAggressive）。
-            产物在 GSV 的 output/uvr5_opt/&lt;数据集&gt;/，清洗后的 clean 人声回到数据集目录。
-          </div>
-          <div className="hint">
-            <b>非语言预设</b>：更低的静音阈值（-50dB）、更短的最短片段（600ms）、更短的停顿判定（150ms）
-            和更少的静音填充（150ms）——避免把轻柔的气口当静音切掉，或把它并进长句。
-          </div>
-          <div className="hint">
-            <b>降噪慎用法</b>：官方降噪是 16k 语音增强模型，会削弱气口 / 叹气 / 耳语；
-            UVR5 已经做过去混响和去回声，非语言素材建议先不要点降噪。若只用降噪结果打标，训练仍可用 sliced/。
+            <label>语言</label>
+            <select value={asrLang} onChange={(e) => setAsrLang(e.target.value)}>
+              <option value="zh">中文 zh</option>
+              <option value="yue">粤语 yue</option>
+              <option value="ja">日语 ja</option>
+              <option value="en">英语 en</option>
+              <option value="ko">韩语 ko</option>
+              <option value="auto">自动 auto</option>
+            </select>
+            <button className="primary" style={{ width: 'auto', marginTop: 0 }} disabled={busy || !selected}
+              onClick={() => void runAsr()}>开始 ASR</button>
           </div>
           <div className="hint">
-            <b>请把所有素材一次传完再点 UVR5。</b>重跑 UVR5 / 切分 / 降噪都会清空对应的下游产物与标注。
+            识别为空的片段会自动记入 <code>nonlang.list</code>，不写进 <code>label.list</code>。
+            首次运行会加载 Fun-ASR-Nano 模型（已下载）。
           </div>
-          <button className="primary" onClick={() => setLog('')}>清空日志</button>
           <pre className="log-box">{log}</pre>
         </div>
+      )}
 
-        <div className="card wide">
-          <div className="card-title">标注文本（可手工修正，格式：wav路径|文本）</div>
-          <textarea className="label-area" value={labelText} onChange={(e) => setLabelText(e.target.value)}
-            placeholder="选择数据集后显示标注；ASR 结果可在此手工修正" spellCheck={false} />
-          <button className="primary" disabled={!selected} onClick={() => void saveLabel()}>保存标注</button>
-          <div className="hint">
-            空文本的片段不会写进 label.list，而是记入 nonlang.list，作为后续非语言训练 token 的候选。
-          </div>
-          {cur && (
-            <div className="hint">
-              当前：{cur.name} · 原始 {cur.raw} · 清洗 {cur.clean} · 切分 {cur.sliced} · 降噪 {cur.denoised} · 非语言 {cur.nonlang}
-            </div>
-          )}
-        </div>
-      </div>
+      {tab === 'label' && <LabelEditor dataset={selected} />}
     </div>
   )
-}
-
-function setViewTrain() {
-  document.querySelector<HTMLElement>('.rail-item[title="模型训练"]')?.click()
 }

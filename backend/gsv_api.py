@@ -23,6 +23,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, UploadFile, File
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from app import DATA, VOICES_FILE, load_voices
@@ -153,6 +154,39 @@ def wavs_in(p: Path):
     return sorted([x for x in p.iterdir() if x.suffix.lower() in (".wav", ".mp3", ".flac", ".ogg", ".m4a")]) if p.exists() else []
 
 
+def clear_downstream(base: Path):
+    """Drop artifacts derived from an old clean/clip set."""
+    for sub in ("sliced", "denoised", "asr"):
+        d = base / sub
+        if d.exists():
+            shutil.rmtree(d)
+    for f in ("label.list", "nonlang.list", "excluded.list"):
+        p = base / f
+        if p.exists():
+            p.unlink()
+
+
+def clear_clean(base: Path):
+    d = base / "clean"
+    if d.exists():
+        shutil.rmtree(d)
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def adopt_final(base: Path, final_dir: Path) -> list[str]:
+    finals = wavs_in(final_dir)
+    if not finals:
+        raise HTTPException(500, "UVR5 未产出 clean 人声文件")
+    clean_dir = clear_clean(base)
+    cleaned = []
+    for f in finals:
+        shutil.copy2(f, clean_dir / f.name)
+        cleaned.append(f.name)
+    clear_downstream(base)
+    return cleaned
+
+
 @router.get("/datasets")
 def list_datasets():
     out = []
@@ -184,7 +218,6 @@ async def upload_raw(name: str, files: list[UploadFile] = File(...)):
     name = safe_name(name)
     raw = dset(name) / "raw"
     raw.mkdir(parents=True, exist_ok=True)
-    (dset(name) / "sliced").mkdir(parents=True, exist_ok=True)
     saved = []
     for f in files:
         suffix = Path(f.filename or "").suffix.lower()
@@ -204,71 +237,117 @@ async def upload_raw(name: str, files: list[UploadFile] = File(...)):
     return {"name": name, "saved": saved, "count": len(saved)}
 
 
+class ImportReq(BaseModel):
+    path: str
+
+
+@router.post("/datasets/{name}/import")
+def import_folder(name: str, req: ImportReq):
+    """Import audio files from a local folder (mirrors the official folder path input)."""
+    name = safe_name(name)
+    src = Path(req.path.strip().strip('"').strip("'"))
+    if not src.is_dir():
+        raise HTTPException(400, f"文件夹不存在：{src}")
+    raw = dset(name) / "raw"
+    raw.mkdir(parents=True, exist_ok=True)
+    saved = []
+    for f in sorted(src.iterdir()):
+        if not f.is_file() or f.suffix.lower() not in (".wav", ".mp3", ".flac", ".ogg", ".m4a"):
+            continue
+        stem = "".join(ch for ch in f.stem if ch.isalnum() or ch in "-_")[:48] or uuid.uuid4().hex[:8]
+        dest = raw / f"{stem}{f.suffix.lower()}"
+        n = 1
+        while dest.exists():
+            dest = raw / f"{stem}_{n}{f.suffix.lower()}"
+            n += 1
+        shutil.copy2(f, dest)
+        saved.append(dest.name)
+    if not saved:
+        raise HTTPException(400, "该文件夹里没有可用音频（wav/mp3/flac/ogg/m4a）")
+    return {"name": name, "saved": saved, "count": len(saved)}
+
+
 class Uvr5Req(BaseModel):
-    pass
+    model: str = ""
+    source: str = "raw"
+
+
+@router.get("/uvr5/models")
+def uvr5_models():
+    """List UVR5 models installed in the GSV checkout (same rule as official WebUI)."""
+    cfg = load_config()
+    root = Path(cfg.get("root") or "")
+    weights = root / "tools" / "uvr5" / "uvr5_weights"
+    models = []
+    if weights.is_dir():
+        for p in sorted(weights.iterdir()):
+            if p.is_file() and (p.suffix in (".pth", ".ckpt")):
+                name = p.stem
+            elif p.is_dir() and "onnx" in p.name:
+                name = p.name
+            else:
+                continue
+            low = name.lower()
+            if "deecho" in low:
+                kind = "deecho"
+            elif "dereverb" in low or "onnx" in low:
+                kind = "dereverb"
+            else:
+                kind = "vocal"
+            models.append({"name": name, "kind": kind, "path": str(p)})
+    return {"models": models, "root": str(weights)}
 
 
 @router.post("/datasets/{name}/uvr5")
-def uvr5_dataset(name: str):
-    """Run the UVR5 chain (vocal extract -> dereverb -> de-echo) on dataset raw/.
+def uvr5_dataset(name: str, req: Uvr5Req):
+    """Run UVR5 on the dataset.
 
-    The chain processes ALL files in raw/ every time it runs. Because the clean
-    vocals replace the previous ones, all downstream artifacts derived from the
-    old clean vocals (clean/, sliced/, asr/, label.list) are cleared after a
-    successful run — otherwise labels would point at stale audio.
-
-    Outputs go to <GSV>/output/uvr5_opt/<name>/, and the clean vocals in
-    final/ are copied back to <dataset>/clean/ for the next stage (slicing).
+    - req.model empty  -> one-click recommended chain (vocal -> dereverb -> de-echo)
+    - req.model set    -> run only that model (official single-model flow), input
+                          is req.source (raw/ or current clean/)
     """
     name = safe_name(name)
     cfg = load_config()
     require_gsv(cfg, "uvr5")
     base = dset(name)
-    raw = base / "raw"
-    if not wavs_in(raw):
-        raise HTTPException(400, "没有原始素材，请先上传")
-
     root = Path(cfg["root"])
     out_root = root / "output" / "uvr5_opt"
-    cmd = [
-        py_exe(cfg), str(script_path(cfg, "uvr5")), str(raw),
-        "--name", name, "--out", str(out_root),
-        "--py", py_exe(cfg),
-    ]
+
+    if req.model:
+        if req.source not in ("raw", "clean"):
+            raise HTTPException(400, "source 只能是 raw 或 clean")
+        src = base / req.source
+        if not wavs_in(src):
+            raise HTTPException(400, f"{req.source}/ 没有音频")
+        cmd = [
+            py_exe(cfg), str(script_path(cfg, "uvr5")), str(src),
+            "--name", name, "--out", str(out_root),
+            "--py", py_exe(cfg),
+            "--single", "--model", req.model,
+        ]
+    else:
+        raw = base / "raw"
+        if not wavs_in(raw):
+            raise HTTPException(400, "没有原始素材，请先上传")
+        cmd = [
+            py_exe(cfg), str(script_path(cfg, "uvr5")), str(raw),
+            "--name", name, "--out", str(out_root),
+            "--py", py_exe(cfg),
+        ]
+
     run = subprocess.run(cmd, capture_output=True, text=True, cwd=str(root), env=sub_env(cfg))
     if run.returncode != 0:
-        raise HTTPException(500, f"UVR5 失败：{(run.stderr or run.stdout)[-800:]}")
+        raise HTTPException(500, f"UVR5 失败：{(run.stderr or run.stdout)[-1200:]}")
 
-    final_dir = out_root / name / "final"
-    finals = wavs_in(final_dir)
-    if not finals:
-        raise HTTPException(500, "UVR5 未产出 clean 人声文件")
-
-    # successful run -> invalidate everything derived from the previous clean set
-    for sub in ("sliced", "asr"):
-        d = base / sub
-        if d.exists():
-            shutil.rmtree(d)
-    label = base / "label.list"
-    if label.exists():
-        label.unlink()
-    clean_dir = base / "clean"
-    if clean_dir.exists():
-        shutil.rmtree(clean_dir)
-    clean_dir.mkdir(parents=True, exist_ok=True)
-
-    cleaned = []
-    for f in finals:
-        shutil.copy2(f, clean_dir / f.name)
-        cleaned.append(f.name)
-
+    cleaned = adopt_final(base, out_root / name / "final")
     return {
         "name": name,
+        "model": req.model or "chain",
         "clean": len(cleaned),
         "files": cleaned[:20],
-        "clean_dir": str(clean_dir),
+        "clean_dir": str(base / "clean"),
         "chain_dir": str(out_root / name),
-        "cleared": ["sliced", "asr", "label.list"],
+        "cleared": ["sliced", "denoised", "asr", "label.list", "nonlang.list", "excluded.list"],
     }
 
 
@@ -332,14 +411,7 @@ def slice_dataset(name: str, req: SliceReq):
     p = resolve_slice_params(req)
 
     # a fresh slice pass invalidates everything derived from the old clips
-    for sub in ("sliced", "denoised", "asr"):
-        d = base / sub
-        if d.exists():
-            shutil.rmtree(d)
-    for f in ("label.list", "nonlang.list"):
-        pth = base / f
-        if pth.exists():
-            pth.unlink()
+    clear_downstream(base)
     sliced.mkdir(parents=True, exist_ok=True)
 
     for i, f in enumerate(inp_files):
@@ -401,7 +473,7 @@ def denoise_dataset(name: str):
         d = base / sub
         if d.exists():
             shutil.rmtree(d)
-    for f in ("label.list", "nonlang.list"):
+    for f in ("label.list", "nonlang.list", "excluded.list"):
         pth = base / f
         if pth.exists():
             pth.unlink()
@@ -463,6 +535,9 @@ def asr_dataset(name: str, req: AsrReq):
     merged.write_text("\n".join(labeled) + ("\n" if labeled else ""), encoding="utf-8")
     nonlang_file = base / "nonlang.list"
     nonlang_file.write_text("\n".join(nonlang) + ("\n" if nonlang else ""), encoding="utf-8")
+    excluded_file = base / "excluded.list"
+    if excluded_file.exists():
+        excluded_file.unlink()
     (base / "asr_meta.json").write_text(json.dumps({
         "source": req.source, "backend": "official funasr_asr.py",
         "lang": req.lang, "label_lines": len(labeled), "nonlang_lines": len(nonlang),
@@ -474,10 +549,10 @@ def asr_dataset(name: str, req: AsrReq):
 
 @router.get("/datasets/{name}/label")
 def get_label(name: str):
+    name = safe_name(name)
     p = dset(name) / "label.list"
-    if not p.exists():
-        raise HTTPException(404, "还没有标注文件")
-    return {"name": name, "content": p.read_text(encoding="utf-8")}
+    # a dataset that has not been labeled yet is not an error; the editor just opens empty
+    return {"name": name, "content": p.read_text(encoding="utf-8") if p.exists() else ""}
 
 
 class LabelReq(BaseModel):
@@ -490,6 +565,123 @@ def set_label(name: str, req: LabelReq):
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(req.content, encoding="utf-8")
     return {"name": name, "lines": len([x for x in req.content.splitlines() if x.strip()])}
+
+
+def _lines(p: Path):
+    return [x for x in p.read_text(encoding="utf-8", errors="ignore").splitlines() if x.strip()] if p.exists() else []
+
+
+def _label_maps(base: Path):
+    labels = {}
+    for line in _lines(base / "label.list"):
+        parts = line.split("|", 3)
+        if len(parts) == 4:
+            labels[Path(parts[0]).name] = {
+                "path": parts[0], "speaker": parts[1], "lang": parts[2], "text": parts[3],
+            }
+    nonlang = {Path(x).name for x in _lines(base / "nonlang.list")}
+    excluded = {Path(x).name for x in _lines(base / "excluded.list")}
+    return labels, nonlang, excluded
+
+
+@router.get("/datasets/{name}/items")
+def list_items(name: str):
+    """Per-clip view of a dataset for the sentence-by-sentence labeling UI."""
+    name = safe_name(name)
+    base = dset(name)
+    labels, nonlang, excluded = _label_maps(base)
+
+    source = None
+    if labels:
+        p = Path(next(iter(labels.values()))["path"])
+        if p.parent.exists():
+            source = p.parent
+    if source is None:
+        for cand in ("sliced", "denoised"):
+            if wavs_in(base / cand):
+                source = base / cand
+                break
+    if source is None:
+        source = base / "sliced"
+
+    items = []
+    for f in wavs_in(source):
+        entry = labels.get(f.name)
+        if entry:
+            status, text = "label", entry["text"]
+        elif f.name in nonlang:
+            status, text = "nonlang", ""
+        elif f.name in excluded:
+            status, text = "excluded", ""
+        else:
+            status, text = "unlabeled", ""
+        items.append({
+            "file": f.name,
+            "path": str(f),
+            "rel": f"{source.name}/{f.name}",
+            "text": text,
+            "status": status,
+            "speaker": entry["speaker"] if entry else source.name,
+            "lang": entry["lang"] if entry else "ZH",
+        })
+    return {"name": name, "source": source.name, "items": items, "count": len(items)}
+
+
+class Item(BaseModel):
+    file: str = ""
+    path: str
+    text: str = ""
+    status: str = "label"
+    speaker: str = ""
+    lang: str = "ZH"
+
+
+class ItemsReq(BaseModel):
+    items: list[Item]
+
+
+@router.post("/datasets/{name}/items")
+def set_items(name: str, req: ItemsReq):
+    name = safe_name(name)
+    base = dset(name)
+    label_lines, nonlang, excluded = [], [], []
+    for it in req.items:
+        status = it.status if it.status in ("label", "nonlang", "excluded", "unlabeled") else "label"
+        if status == "unlabeled":
+            continue
+        text = it.text.strip()
+        if status == "label" and not text:
+            status = "nonlang"
+        if status == "label":
+            spk = it.speaker or "sliced"
+            lang = it.lang or "ZH"
+            label_lines.append(f"{it.path}|{spk}|{lang}|{text}")
+        elif status == "nonlang":
+            nonlang.append(it.path)
+        else:
+            excluded.append(it.path)
+
+    (base / "label.list").write_text("\n".join(label_lines) + ("\n" if label_lines else ""), encoding="utf-8")
+    (base / "nonlang.list").write_text("\n".join(nonlang) + ("\n" if nonlang else ""), encoding="utf-8")
+    (base / "excluded.list").write_text("\n".join(excluded) + ("\n" if excluded else ""), encoding="utf-8")
+    return {"name": name, "label": len(label_lines), "nonlang": len(nonlang), "excluded": len(excluded)}
+
+
+@router.get("/datasets/{name}/clip")
+def get_clip(name: str, path: str):
+    name = safe_name(name)
+    base = dset(name).resolve()
+    p = Path(path)
+    if not p.is_absolute():
+        p = base / p
+    try:
+        p = p.resolve()
+    except Exception:
+        raise HTTPException(400, "非法路径")
+    if not p.is_relative_to(base) or not p.is_file() or p.suffix.lower() not in (".wav", ".mp3", ".flac", ".ogg", ".m4a"):
+        raise HTTPException(404, "音频不存在")
+    media = {".wav": "audio/wav", ".mp3": "audio/mpeg", ".flac": "audio/flac", ".ogg": "audio/ogg", ".m4a": "audio/mp4"}.get(p.suffix.lower(), "application/octet-stream")
+    return FileResponse(str(p), media_type=media)
 
 
 # --------------------------------------------------------------------------- #

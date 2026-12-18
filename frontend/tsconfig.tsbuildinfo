@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/prepview.tsx","./src/settingsview.tsx","./src/trainview.tsx","./src/workspacerail.tsx","./src/api.ts","./src/main.tsx","./src/project.ts"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/labeleditor.tsx","./src/prepview.tsx","./src/settingsview.tsx","./src/trainview.tsx","./src/workspacerail.tsx","./src/api.ts","./src/main.tsx","./src/project.ts"],"version":"5.9.3"}
