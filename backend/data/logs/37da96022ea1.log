@@ -1,6 +1,0 @@
-输入：projects/voice-studio/backend/data/datasets/stream-test/clean -> 输出：projects/voice-studio/backend/data/datasets/stream-test/sliced
-$ "C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits\.venv\Scripts\python.exe" "-s" "C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits\tools\run_slice.py" "C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\voice-studio\backend\data\datasets\stream-test\clean\sample_output.wav" "C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\voice-studio\backend\data\datasets\stream-test\sliced" "-34" "4000" "300" "10" "500" "0.9" "0.25" "0" "1"
-执行完毕，请检查输出文件
-$ "C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits\.venv\Scripts\python.exe" "-s" "C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits\tools\run_slice.py" "C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\voice-studio\backend\data\datasets\stream-test\clean\sample_output_1.wav" "C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\voice-studio\backend\data\datasets\stream-test\sliced" "-34" "4000" "300" "10" "500" "0.9" "0.25" "1" "1"
-执行完毕，请检查输出文件
-切分完成：2 段
