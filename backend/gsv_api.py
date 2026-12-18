@@ -42,12 +42,14 @@ DEFAULT_CONFIG = {
 
 # official script relative paths
 SCRIPTS = {
-    "slice": "tools/slice_audio.py",
+    # thin soundfile-backed entry around the official tools/slicer2.py
+    "slice": "tools/run_slice.py",
     "asr": "tools/asr/funasr_asr.py",
     "s1": "GPT_SoVITS/s1_train.py",
     "s2": "GPT_SoVITS/s2_train.py",
     "s2_v3": "GPT_SoVITS/s2_train_v3_lora.py",
     "uvr5": "uvr5_pipeline.py",
+    "denoise": "tools/cmd-denoise.py",
 }
 
 train_state = {"running": False, "pid": None, "start": None, "cmd": "", "returncode": None}
@@ -79,6 +81,25 @@ def script_path(cfg: dict, key: str) -> Path:
     root = Path(cfg.get("root") or "")
     rel = SCRIPTS[key]
     return root / rel
+
+
+def sub_env(cfg: dict) -> dict:
+    """Environment for GSV subprocesses: keep model caches inside the repo.
+
+    The default `~/.cache/modelscope` can be non-writable on Windows; ASR and
+    denoise download models through modelscope, so point the cache at the GSV
+    checkout instead.
+    """
+    env = os.environ.copy()
+    root = Path(cfg.get("root") or ".")
+    cache = root / ".cache" / "modelscope"
+    home = root / ".modelscope"
+    cache.mkdir(parents=True, exist_ok=True)
+    home.mkdir(parents=True, exist_ok=True)
+    env["MODELSCOPE_CACHE"] = str(cache)
+    env["MODELSCOPE_HOME"] = str(home)
+    env.setdefault("HF_HOME", str(root / ".cache" / "huggingface"))
+    return env
 
 
 def require_gsv(cfg: dict, *keys: str):
@@ -140,14 +161,19 @@ def list_datasets():
             continue
         raw = wavs_in(d / "raw")
         clean = wavs_in(d / "clean")
+        denoised = wavs_in(d / "denoised")
         sliced = wavs_in(d / "sliced")
         label = d / "label.list"
+        nonlang = d / "nonlang.list"
+        nonlang_n = len([x for x in nonlang.read_text(encoding="utf-8").splitlines() if x.strip()]) if nonlang.exists() else 0
         out.append({
             "name": d.name,
             "raw": len(raw),
             "clean": len(clean),
+            "denoised": len(denoised),
             "sliced": len(sliced),
             "labeled": label.exists(),
+            "nonlang": nonlang_n,
             "duration_hint": round(len(sliced) * 3.0 / 60, 2),  # rough
         })
     return out
@@ -209,7 +235,7 @@ def uvr5_dataset(name: str):
         "--name", name, "--out", str(out_root),
         "--py", py_exe(cfg),
     ]
-    run = subprocess.run(cmd, capture_output=True, text=True, cwd=str(root))
+    run = subprocess.run(cmd, capture_output=True, text=True, cwd=str(root), env=sub_env(cfg))
     if run.returncode != 0:
         raise HTTPException(500, f"UVR5 失败：{(run.stderr or run.stdout)[-800:]}")
 
@@ -246,14 +272,48 @@ def uvr5_dataset(name: str):
     }
 
 
+# Official webui slice defaults (threshold/min_length/min_interval/hop_size/
+# max_sil_kept/max_amp/alpha). The nonlang preset keeps soft breaths, sighs and
+# whispers: lower silence threshold, much shorter minimum clip, shorter pause
+# needed for a cut, and less silence padding.
+SLICE_PRESETS = {
+    "speech": {
+        "threshold": -34, "min_length": 4000, "min_interval": 300,
+        "hop_size": 10, "max_sil_kept": 500, "max_amp": 0.9, "alpha": 0.25,
+    },
+    "nonlang": {
+        "threshold": -50, "min_length": 600, "min_interval": 150,
+        "hop_size": 10, "max_sil_kept": 150, "max_amp": 0.9, "alpha": 0.25,
+    },
+}
+
+
 class SliceReq(BaseModel):
-    threshold: int = -40
-    min_length: int = 5000
-    min_interval: int = 300
-    hop_size: int = 10
-    max_sil_kept: int = 500
-    max_sec: int = 30
-    alpha: float = 0.9
+    preset: str = "speech"
+    threshold: int | None = None
+    min_length: int | None = None
+    min_interval: int | None = None
+    hop_size: int | None = None
+    max_sil_kept: int | None = None
+    max_amp: float | None = None
+    alpha: float | None = None
+
+
+def resolve_slice_params(req: SliceReq) -> dict:
+    if req.preset not in SLICE_PRESETS:
+        raise HTTPException(400, f"未知切分预设：{req.preset}")
+    p = dict(SLICE_PRESETS[req.preset])
+    for k in p:
+        v = getattr(req, k)
+        if v is not None:
+            p[k] = v
+    if not (p["min_length"] >= p["min_interval"] >= p["hop_size"]):
+        raise HTTPException(400, "参数需满足 min_length ≥ min_interval ≥ hop_size")
+    if p["max_sil_kept"] < p["hop_size"]:
+        raise HTTPException(400, "参数需满足 max_sil_kept ≥ hop_size")
+    if not (0 < p["max_amp"] <= 1) or not (0 <= p["alpha"] <= 1):
+        raise HTTPException(400, "max_amp 需在 (0,1]，alpha 需在 [0,1]")
+    return p
 
 
 @router.post("/datasets/{name}/slice")
@@ -265,33 +325,92 @@ def slice_dataset(name: str, req: SliceReq):
     # prefer clean/ (output of UVR5 chain) if it exists, else raw/
     src = base / "clean" if wavs_in(base / "clean") else base / "raw"
     sliced = base / "sliced"
-    sliced.mkdir(parents=True, exist_ok=True)
     inp_files = wavs_in(src)
     if not inp_files:
         raise HTTPException(400, "没有可用素材（先上传，或先跑 UVR5 得到 clean 人声）")
 
-    cmds = []
+    p = resolve_slice_params(req)
+
+    # a fresh slice pass invalidates everything derived from the old clips
+    for sub in ("sliced", "denoised", "asr"):
+        d = base / sub
+        if d.exists():
+            shutil.rmtree(d)
+    for f in ("label.list", "nonlang.list"):
+        pth = base / f
+        if pth.exists():
+            pth.unlink()
+    sliced.mkdir(parents=True, exist_ok=True)
+
     for i, f in enumerate(inp_files):
-        # official positional args, single part
+        # official positional args:
+        # inp opt threshold min_length min_interval hop_size max_sil_kept
+        # _max alpha i_part all_part
         cmd = [
             py_exe(cfg), "-s", str(script_path(cfg, "slice")),
             str(f), str(sliced),
-            str(req.threshold), str(req.min_length), str(req.min_interval),
-            str(req.hop_size), str(req.max_sil_kept), str(req.max_sec),
-            str(req.alpha), str(i), "1",
+            str(p["threshold"]), str(p["min_length"]), str(p["min_interval"]),
+            str(p["hop_size"]), str(p["max_sil_kept"]), str(p["max_amp"]),
+            str(p["alpha"]), str(i), "1",
         ]
-        cmds.append(" ".join(f'"{c}"' for c in cmd))
-
-    for cmd in cmds:
-        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, cwd=cfg["root"])
+        r = subprocess.run(cmd, capture_output=True, text=True, cwd=cfg["root"], env=sub_env(cfg))
         if r.returncode != 0:
-            raise HTTPException(500, f"切分失败：{r.stderr[-500:]}")
+            raise HTTPException(500, f"切分失败：{(r.stderr or r.stdout)[-500:]}")
 
     out = wavs_in(sliced)
-    return {"name": name, "sliced": len(out), "files": [x.name for x in out[:20]]}
+    meta = {"preset": req.preset, "params": p, "input": str(src), "count": len(out),
+            "files": [x.name for x in out[:50]]}
+    (base / "slice_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"name": name, "preset": req.preset, "params": p, "sliced": len(out),
+            "files": [x.name for x in out[:20]]}
+
+
+@router.post("/datasets/{name}/denoise")
+def denoise_dataset(name: str):
+    """Optional speech denoise via the official tools/cmd-denoise.py.
+
+    Expects sliced/; writes denoised/. NOTE: the model is a 16 kHz speech
+    enhancer, so breaths / sighs / whispers can be attenuated. Do not use it
+    blindly for non-language material.
+    """
+    name = safe_name(name)
+    cfg = load_config()
+    require_gsv(cfg, "denoise")
+    base = dset(name)
+    sliced = base / "sliced"
+    denoised = base / "denoised"
+    if not wavs_in(sliced):
+        raise HTTPException(400, "没有切分后的音频，请先切分")
+    if denoised.exists():
+        shutil.rmtree(denoised)
+    denoised.mkdir(parents=True, exist_ok=True)
+
+    cmd = [
+        py_exe(cfg), "-s", str(script_path(cfg, "denoise")),
+        "-i", str(sliced), "-o", str(denoised), "-p", "float32",
+    ]
+    run = subprocess.run(cmd, capture_output=True, text=True, cwd=cfg["root"], env=sub_env(cfg))
+    if run.returncode != 0:
+        raise HTTPException(500, f"降噪失败：{(run.stderr or run.stdout)[-600:]}")
+    out = wavs_in(denoised)
+    if not out:
+        raise HTTPException(500, f"降噪未产出文件：{(run.stdout or run.stderr)[-600:]}")
+
+    # labels derived from the old denoised set are no longer trustworthy
+    for sub in ("asr",):
+        d = base / sub
+        if d.exists():
+            shutil.rmtree(d)
+    for f in ("label.list", "nonlang.list"):
+        pth = base / f
+        if pth.exists():
+            pth.unlink()
+
+    return {"name": name, "denoised": len(out), "sliced": len(wavs_in(sliced))}
 
 
 class AsrReq(BaseModel):
+    source: str = "sliced"
     size: str = "large-v3"
     lang: str = "zh"
     precision: str = "float16"
@@ -303,31 +422,54 @@ def asr_dataset(name: str, req: AsrReq):
     cfg = load_config()
     require_gsv(cfg, "asr")
     base = dset(name)
-    sliced = base / "sliced"
+    if req.source not in ("sliced", "denoised"):
+        raise HTTPException(400, "source 只能是 sliced 或 denoised")
+    inp_dir = base / req.source
     asr_dir = base / "asr"
+    if not wavs_in(inp_dir):
+        raise HTTPException(400, f"{req.source}/ 没有音频，请先切分或降噪")
+    if asr_dir.exists():
+        shutil.rmtree(asr_dir)
     asr_dir.mkdir(parents=True, exist_ok=True)
-    if not wavs_in(sliced):
-        raise HTTPException(400, "没有切分后的音频，请先切分")
 
     cmd = [
         py_exe(cfg), "-s", str(script_path(cfg, "asr")),
-        "-i", str(sliced), "-o", str(asr_dir),
+        "-i", str(inp_dir), "-o", str(asr_dir),
         "-s", req.size, "-l", req.lang, "-p", req.precision,
     ]
-    run = subprocess.run(" ".join(f'"{c}"' for c in cmd), shell=True, capture_output=True, text=True, cwd=cfg["root"])
+    run = subprocess.run(cmd, capture_output=True, text=True, cwd=cfg["root"], env=sub_env(cfg))
     if run.returncode != 0:
-        raise HTTPException(500, f"ASR 失败：{run.stderr[-600:]}")
+        raise HTTPException(500, f"ASR 失败：{(run.stderr or run.stdout)[-600:]}")
 
     # official ASR writes <basename>.list into asr_dir
     lists = sorted(asr_dir.glob("*.list"))
     if not lists:
-        raise HTTPException(500, "ASR 未生成 .list 标注文件")
-    merged = base / "label.list"
+        raise HTTPException(500, f"ASR 未生成 .list 标注文件：{(run.stderr or run.stdout)[-600:]}")
     lines = []
     for lp in lists:
         lines += [x for x in lp.read_text(encoding="utf-8", errors="ignore").splitlines() if x.strip()]
-    merged.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return {"name": name, "label": str(merged), "lines": len(lines)}
+
+    # empty transcript = non-language candidate; keep it out of label.list
+    labeled, nonlang = [], []
+    for line in lines:
+        parts = line.split("|", 3)
+        text = parts[3].strip() if len(parts) == 4 else ""
+        if text:
+            labeled.append("|".join(parts))
+        else:
+            nonlang.append(parts[0])
+
+    merged = base / "label.list"
+    merged.write_text("\n".join(labeled) + ("\n" if labeled else ""), encoding="utf-8")
+    nonlang_file = base / "nonlang.list"
+    nonlang_file.write_text("\n".join(nonlang) + ("\n" if nonlang else ""), encoding="utf-8")
+    (base / "asr_meta.json").write_text(json.dumps({
+        "source": req.source, "backend": "official funasr_asr.py",
+        "lang": req.lang, "label_lines": len(labeled), "nonlang_lines": len(nonlang),
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    return {"name": name, "source": req.source, "label": str(merged),
+            "lines": len(labeled), "nonlang": len(nonlang)}
 
 
 @router.get("/datasets/{name}/label")
@@ -397,7 +539,7 @@ def train_start(req: TrainReq):
             append_log(f"--- step {idx}: {cmd}")
             train_state["cmd"] = cmd
             try:
-                p = subprocess.Popen(cmd, shell=True, cwd=cfg["root"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                p = subprocess.Popen(cmd, shell=True, cwd=cfg["root"], env=sub_env(cfg), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 train_state["pid"] = p.pid
                 for line in p.stdout:
                     append_log(line.rstrip())

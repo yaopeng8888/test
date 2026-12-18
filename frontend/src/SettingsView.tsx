@@ -68,9 +68,10 @@ export default function SettingsView({ onChanged }: { onChanged?: () => void }) 
           {!cfg && <div className="hint">保存配置后显示</div>}
         </div>
         <div className="hint">
-          需要 GPT-SoVITS 仓库内存在 tools/slice_audio.py、tools/asr/funasr_asr.py、
-          GPT_SoVITS/s1_train.py、GPT_SoVITS/s2_train.py、uvr5_pipeline.py。
-          切分 / ASR / 训练调用官方脚本；UVR5 调用仓库根目录的 uvr5_pipeline.py。
+          需要 GPT-SoVITS 仓库内存在 tools/run_slice.py、tools/asr/funasr_asr.py、
+          tools/cmd-denoise.py、GPT_SoVITS/s1_train.py、GPT_SoVITS/s2_train.py、uvr5_pipeline.py。
+          切分走 tools/run_slice.py（封装官方 slicer2.py，用 soundfile 解码，不依赖 ffmpeg CLI）；
+          ASR / 降噪 / 训练调用官方脚本；UVR5 调用仓库根目录的 uvr5_pipeline.py。
         </div>
         <pre className="log-box">{log}</pre>
       </div>

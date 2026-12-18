@@ -169,6 +169,35 @@
 .pipeline .arrow {
   color: #5c6570;
 }
+.param-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+}
+.param-label {
+  font-size: 11px;
+  color: #7b8490;
+  min-width: 68px;
+}
+.param-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px 10px;
+  margin: 8px 0 10px;
+}
+.param-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 10px;
+  color: #7b8490;
+}
+.param-grid input {
+  width: 100%;
+  font-size: 11px;
+  padding: 3px 5px;
+}
 .log-box {
   background: #101316;
   border: 1px solid #262b32;
