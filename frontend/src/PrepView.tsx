@@ -15,6 +15,17 @@ type SliceParams = {
 
 type Tab = 'data' | 'uvr5' | 'slice' | 'denoise' | 'asr' | 'label'
 
+type PathEntry = { rel: string; abs: string }
+type Paths = {
+  dataset: Record<string, PathEntry>
+  uvr5: {
+    root: PathEntry | null
+    final: PathEntry | null
+    models: PathEntry | null
+    chain: { vocal: PathEntry | null; dereverb: PathEntry | null; deecho: PathEntry | null }
+  }
+}
+
 const SLICE_PRESETS: Record<'speech' | 'nonlang', SliceParams> = {
   speech: {
     threshold: -34, min_length: 4000, min_interval: 300,
@@ -50,6 +61,18 @@ function kindLabel(kind: string) {
   return '人声分离'
 }
 
+function PathLine({ input, output, inputTitle, outputTitle }: {
+  input: string; output: string; inputTitle?: string; outputTitle?: string
+}) {
+  return (
+    <div className="path-line">
+      <span><b>输入</b> <code title={inputTitle}>{input}</code></span>
+      <span className="arrow">→</span>
+      <span><b>输出</b> <code title={outputTitle}>{output}</code></span>
+    </div>
+  )
+}
+
 export default function PrepView() {
   const [datasets, setDatasets] = useState<Dataset[]>([])
   const [name, setName] = useState('')
@@ -67,8 +90,10 @@ export default function PrepView() {
   const [uvrSource, setUvrSource] = useState<'raw' | 'clean'>('raw')
   const [importPath, setImportPath] = useState('')
   const [dragOver, setDragOver] = useState(false)
+  const [paths, setPaths] = useState<Paths | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
   const folderRef = useRef<HTMLInputElement>(null)
+  const logRef = useRef<HTMLPreElement>(null)
 
   const refresh = useCallback(async () => {
     try {
@@ -85,6 +110,17 @@ export default function PrepView() {
       setUvrModel((prev) => prev || r.models?.[0]?.name || '')
     }).catch((e: any) => setLog(e.message))
   }, [])
+
+  useEffect(() => {
+    if (!selected) { setPaths(null); return }
+    req(`/datasets/${encodeURIComponent(selected)}/paths`)
+      .then((p) => setPaths(p))
+      .catch(() => setPaths(null))
+  }, [selected])
+
+  useEffect(() => {
+    if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight
+  }, [log])
 
   function choosePreset(p: 'speech' | 'nonlang') {
     setPreset(p); setParams(SLICE_PRESETS[p])
@@ -125,60 +161,83 @@ export default function PrepView() {
     if (e.dataTransfer.files?.length) void upload(e.dataTransfer.files)
   }
 
+  function pushLog(line: string) {
+    setLog((prev) => {
+      const next = prev ? prev + '\n' + line : line
+      const lines = next.split('\n')
+      return lines.length > 600 ? lines.slice(-600).join('\n') : next
+    })
+  }
+
+  async function runJob(path: string, body: any, label: string) {
+    if (!selected) return
+    setBusy(true); setLog('')
+    try {
+      const r = await req(path, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      const jobId = r.job_id
+      if (!jobId) { pushLog(`${label} 已提交`); setBusy(false); void refresh(); return }
+      const es = new EventSource(`${API}/jobs/${jobId}/stream`)
+      let finished = false
+      const finish = (payload: any) => {
+        if (finished) return
+        finished = true
+        es.close()
+        if (payload?.status === 'error') pushLog(`[失败] ${payload.error || '未知错误'}`)
+        else pushLog(`[完成] ${label}`)
+        setBusy(false); void refresh()
+      }
+      es.onmessage = (ev) => {
+        try { const d = JSON.parse(ev.data); if (d.line) pushLog(d.line) } catch { /* ignore */ }
+      }
+      es.addEventListener('done', (ev) => {
+        try { finish(JSON.parse((ev as MessageEvent).data)) } catch { finish({ status: 'done' }) }
+      })
+      es.onerror = () => {
+        if (finished) return
+        es.close()
+        pushLog('[SSE 断开，改用轮询]')
+        const poll = async () => {
+          try {
+            const j = await req(`/jobs/${jobId}`)
+            if (j.lines) setLog(j.lines.join('\n'))
+            if (j.status === 'done' || j.status === 'error') { finish(j); return }
+          } catch (e: any) { pushLog(`[轮询失败] ${e.message}`) }
+          setTimeout(poll, 1000)
+        }
+        void poll()
+      }
+    } catch (e: any) { setLog(`提交失败：${e.message}`); setBusy(false) }
+  }
+
   async function runUvr5(single: boolean) {
     if (!selected) { setLog('请先选择数据集'); return }
     if (single && !uvrModel) { setLog('请选择 UVR5 模型'); return }
     const what = single ? `模型 ${uvrModel}（输入 ${uvrSource}/）` : '一键推荐三步（人声 → 去混响 → 去回声）'
     if (!window.confirm(`${what}\n会重新生成 clean 人声，并清空切分/降噪/ASR/标注。\n\n继续？`)) return
-    setBusy(true); setLog(`UVR5 处理中：${what}…`)
-    try {
-      const r = await req(`/datasets/${encodeURIComponent(selected)}/uvr5`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(single ? { model: uvrModel, source: uvrSource } : {}),
-      })
-      setLog(`UVR5 完成：${r.clean} 个 clean 人声 → ${r.clean_dir}（已清空下游产物）`)
-      void refresh()
-    } catch (e: any) { setLog(`UVR5 失败：${e.message}`) } finally { setBusy(false) }
+    await runJob(`/datasets/${encodeURIComponent(selected)}/uvr5`,
+      single ? { model: uvrModel, source: uvrSource } : {}, `UVR5：${what}`)
   }
 
   async function runSlice() {
     if (!selected) { setLog('请先选择数据集'); return }
     if (!window.confirm('切分会清空现有的切分/降噪/ASR/标注。继续？')) return
-    setBusy(true); setLog(`切分中（${preset === 'nonlang' ? '非语言' : '语音'}预设）…`)
-    try {
-      const r = await req(`/datasets/${encodeURIComponent(selected)}/slice`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ preset, ...params }),
-      })
-      setLog(`切分完成：${r.sliced} 段（预设 ${preset}，阈值 ${r.params.threshold}dB，最短 ${r.params.min_length}ms）`)
-      void refresh()
-    } catch (e: any) { setLog(`切分失败：${e.message}`) } finally { setBusy(false) }
+    await runJob(`/datasets/${encodeURIComponent(selected)}/slice`, { preset, ...params },
+      `切分（${preset === 'nonlang' ? '非语言' : '语音'}预设）`)
   }
 
   async function runDenoise() {
     if (!selected) { setLog('请先选择数据集'); return }
     if (!window.confirm('降噪使用官方 16k 语音增强模型，输出 16k 单声道；对气口、叹气、耳语可能明显削弱。\n重跑降噪会清空现有 ASR 结果与标注。\n\n继续？')) return
-    setBusy(true); setLog('降噪中…')
-    try {
-      const r = await req(`/datasets/${encodeURIComponent(selected)}/denoise`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
-      })
-      setLog(`降噪完成：${r.denoised}/${r.sliced} 个片段 → denoised/`)
-      void refresh()
-    } catch (e: any) { setLog(`降噪失败：${e.message}`) } finally { setBusy(false) }
+    await runJob(`/datasets/${encodeURIComponent(selected)}/denoise`, {}, '降噪')
   }
 
   async function runAsr() {
     if (!selected) { setLog('请先选择数据集'); return }
-    setBusy(true); setLog(`ASR 打标中（输入 ${asrSource}/，语言 ${asrLang}）…`)
-    try {
-      const r = await req(`/datasets/${encodeURIComponent(selected)}/asr`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ source: asrSource, lang: asrLang }),
-      })
-      setLog(`ASR 完成：${r.lines} 行文字标注，${r.nonlang} 条空文本记入 nonlang.list`)
-      void refresh()
-    } catch (e: any) { setLog(`ASR 失败：${e.message}`) } finally { setBusy(false) }
+    await runJob(`/datasets/${encodeURIComponent(selected)}/asr`, { source: asrSource, lang: asrLang },
+      `ASR（输入 ${asrSource}/，语言 ${asrLang}）`)
   }
 
   const cur = datasets.find((d) => d.name === selected)
@@ -213,6 +272,9 @@ export default function PrepView() {
         <div className="prep-grid">
           <div className="card">
             <div className="card-title">新建数据集 / 上传素材</div>
+            <PathLine input="浏览器上传 / 本机路径"
+              output={paths?.dataset.raw?.rel || 'projects/voice-studio/backend/data/datasets/<数据集>/raw/'}
+              outputTitle={paths?.dataset.raw?.abs} />
             <input className="full" placeholder="数据集名称（如：旁白-常态）" value={name} onChange={(e) => setName(e.target.value)} />
             <div className={`dropzone ${dragOver ? 'over' : ''}`}
               onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
@@ -256,6 +318,11 @@ export default function PrepView() {
       {tab === 'uvr5' && (
         <div className="card">
           <div className="card-title">UVR5 · 人声分离 / 去混响 / 去延迟</div>
+          <PathLine
+            input={`${paths?.dataset.raw?.rel || 'projects/voice-studio/backend/data/datasets/<数据集>/raw/'} 或 clean/`}
+            output={paths?.uvr5.root?.rel || 'projects/gpt-sovits/output/uvr5_opt/<数据集>'}
+            inputTitle={paths?.dataset.raw?.abs}
+            outputTitle={paths?.uvr5.root?.abs} />
           <div className="row">
             <label>模型</label>
             <select value={uvrModel} onChange={(e) => setUvrModel(e.target.value)}>
@@ -283,15 +350,27 @@ export default function PrepView() {
             模型权重目录：<code>tools/uvr5/uvr5_weights/</code>。
           </div>
           <div className="hint">
+            单模型：<code>{paths?.uvr5.root?.rel || '.../uvr5_opt/<数据集>'}/models/&lt;模型&gt;/&#123;vocals,other&#125;</code>；
+            一键三步：<code>.../&#123;1_vocal,2_dereverb,3_deecho&#125;</code>；
+            最终回写到 <code>{paths?.dataset.clean?.rel || '.../datasets/<数据集>/clean/'}</code>。
+          </div>
+          <div className="hint">
             去混响/去延迟会清空切分、降噪、ASR 与标注；人声分离后请重新切分。
           </div>
-          <pre className="log-box tall">{log}</pre>
+          <pre className="log-box tall" ref={logRef}>{log}</pre>
         </div>
       )}
 
       {tab === 'slice' && (
         <div className="card">
           <div className="card-title">切分 · 官方 slicer2（soundfile 解码）</div>
+          <PathLine
+            input={cur && cur.clean > 0
+              ? (paths?.dataset.clean?.rel || '.../datasets/<数据集>/clean/')
+              : (paths?.dataset.raw?.rel || '.../datasets/<数据集>/raw/')}
+            output={paths?.dataset.sliced?.rel || 'projects/voice-studio/backend/data/datasets/<数据集>/sliced/'}
+            inputTitle={cur && cur.clean > 0 ? paths?.dataset.clean?.abs : paths?.dataset.raw?.abs}
+            outputTitle={paths?.dataset.sliced?.abs} />
           <div className="param-row">
             <label className="param-label">切分预设</label>
             <select value={preset} onChange={(e) => choosePreset(e.target.value as 'speech' | 'nonlang')}>
@@ -317,13 +396,18 @@ export default function PrepView() {
             <b>非语言预设</b>：更低的静音阈值（-50dB）、更短的最短片段（600ms）、更短的停顿判定（150ms）
             和更少的静音填充（150ms），避免把轻柔的气口当静音切掉或并进长句。
           </div>
-          <pre className="log-box">{log}</pre>
+          <pre className="log-box" ref={logRef}>{log}</pre>
         </div>
       )}
 
       {tab === 'denoise' && (
         <div className="card">
           <div className="card-title">降噪 · 官方 cmd-denoise（可选）</div>
+          <PathLine
+            input={paths?.dataset.sliced?.rel || 'projects/voice-studio/backend/data/datasets/<数据集>/sliced/'}
+            output={paths?.dataset.denoised?.rel || 'projects/voice-studio/backend/data/datasets/<数据集>/denoised/'}
+            inputTitle={paths?.dataset.sliced?.abs}
+            outputTitle={paths?.dataset.denoised?.abs} />
           <div className="row">
             <button className="primary" style={{ width: 'auto', marginTop: 0 }} disabled={busy || !selected}
               onClick={() => void runDenoise()}>开始降噪</button>
@@ -333,13 +417,20 @@ export default function PrepView() {
             官方降噪是 16k 语音增强模型，会削弱气口 / 叹气 / 耳语。UVR5 已经做过去混响和去回声，
             非语言素材建议跳过降噪；若只用降噪结果打标，训练仍可用 sliced/。
           </div>
-          <pre className="log-box">{log}</pre>
+          <pre className="log-box" ref={logRef}>{log}</pre>
         </div>
       )}
 
       {tab === 'asr' && (
         <div className="card">
           <div className="card-title">ASR 打标 · 官方 funasr_asr</div>
+          <PathLine
+            input={asrSource === 'sliced'
+              ? (paths?.dataset.sliced?.rel || '.../datasets/<数据集>/sliced/')
+              : (paths?.dataset.denoised?.rel || '.../datasets/<数据集>/denoised/')}
+            output={`${paths?.dataset.asr?.rel || '.../datasets/<数据集>/asr/'} → label.list / nonlang.list`}
+            inputTitle={asrSource === 'sliced' ? paths?.dataset.sliced?.abs : paths?.dataset.denoised?.abs}
+            outputTitle={paths?.dataset.asr?.abs} />
           <div className="row">
             <label>输入</label>
             <select value={asrSource} onChange={(e) => setAsrSource(e.target.value as 'sliced' | 'denoised')}>
@@ -362,11 +453,20 @@ export default function PrepView() {
             识别为空的片段会自动记入 <code>nonlang.list</code>，不写进 <code>label.list</code>。
             首次运行会加载 Fun-ASR-Nano 模型（已下载）。
           </div>
-          <pre className="log-box">{log}</pre>
+          <pre className="log-box tall" ref={logRef}>{log}</pre>
         </div>
       )}
 
-      {tab === 'label' && <LabelEditor dataset={selected} />}
+      {tab === 'label' && (
+        <>
+          <PathLine
+            input={paths?.dataset.sliced?.rel || '.../datasets/<数据集>/sliced/（或 denoised/）'}
+            output={`${paths?.dataset.label?.rel || '.../datasets/<数据集>/label.list'} / nonlang.list / excluded.list`}
+            inputTitle={paths?.dataset.sliced?.abs}
+            outputTitle={paths?.dataset.label?.abs} />
+          <LabelEditor dataset={selected} />
+        </>
+      )}
     </div>
   )
 }

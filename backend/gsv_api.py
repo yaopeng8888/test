@@ -11,6 +11,7 @@ configured GPT-SoVITS checkout:
 
 Reference: RVC-Boss/GPT-SoVITS webui.py (commands above copied from it).
 """
+import asyncio
 import json
 import os
 import re
@@ -23,7 +24,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, UploadFile, File
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from app import DATA, VOICES_FILE, load_voices
@@ -54,6 +55,154 @@ SCRIPTS = {
 }
 
 train_state = {"running": False, "pid": None, "start": None, "cmd": "", "returncode": None}
+
+# --------------------------------------------------------------------------- #
+# streaming jobs (data prep)
+# --------------------------------------------------------------------------- #
+JOBS: dict[str, dict] = {}
+LOGS_DIR = DATA / "logs"
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
+WORKSPACE = DATA.parents[3] if len(DATA.parents) > 3 else DATA.parent
+
+
+def rel_path(p: Path) -> str:
+    """Display path relative to the dsh_work workspace when possible."""
+    try:
+        return p.resolve().relative_to(WORKSPACE.resolve()).as_posix()
+    except Exception:
+        return str(p)
+
+
+def append_job_log(job: dict, line: str):
+    try:
+        with open(job["log"], "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+    # also echo to the backend console (bat window) without failing on encoding
+    try:
+        print(line, flush=True)
+    except Exception:
+        try:
+            sys.stdout.buffer.write(line.encode("utf-8", "replace") + b"\n")
+            sys.stdout.buffer.flush()
+        except Exception:
+            pass
+
+
+def start_job(kind: str, dataset: str, worker) -> dict:
+    """Run `worker(log)` in a background thread; return a job handle."""
+    job_id = uuid.uuid4().hex[:12]
+    job = {
+        "id": job_id, "kind": kind, "dataset": dataset,
+        "status": "running", "started": time.time(), "ended": None,
+        "result": None, "error": None,
+        "log": str(LOGS_DIR / f"{job_id}.log"),
+    }
+    JOBS[job_id] = job
+
+    def log(line: str):
+        append_job_log(job, line)
+
+    def runner():
+        try:
+            job["result"] = worker(log)
+            job["status"] = "done"
+        except Exception as e:
+            job["error"] = str(e)
+            job["status"] = "error"
+            log(f"ERROR: {e}")
+        finally:
+            job["ended"] = time.time()
+
+    threading.Thread(target=runner, daemon=True).start()
+    return {"job_id": job_id}
+
+
+def run_stream(cmd, cwd: str, env: dict, log, shell: bool = False):
+    """Run a child process and forward its output line by line.
+
+    Returns (returncode, output_tail). stderr is merged into stdout so the UI
+    and the console see the same stream (tqdm progress bars included).
+    """
+    env = dict(env)
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    shown = cmd if isinstance(cmd, str) else " ".join(f'"{c}"' for c in cmd)
+    log(f"$ {shown}")
+    p = subprocess.Popen(
+        cmd, cwd=cwd, env=env, shell=shell,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
+    )
+    lines = []
+    try:
+        # readline() instead of iterating the TextIOWrapper: iteration buffers
+        # ahead, which would delay tqdm/progress lines until the process ends.
+        while True:
+            raw = p.stdout.readline()
+            if not raw:
+                break
+            line = raw.rstrip("\r\n")
+            if line:
+                lines.append(line)
+                log(line)
+        p.wait()
+    finally:
+        if p.stdout:
+            try:
+                p.stdout.close()
+            except Exception:
+                pass
+    return p.returncode, "\n".join(lines)
+
+
+def job_summary(job: dict) -> dict:
+    return {k: v for k, v in job.items() if k != "log"}
+
+
+@router.get("/jobs/{job_id}")
+def get_job(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "任务不存在")
+    log_file = Path(job["log"])
+    lines = log_file.read_text(encoding="utf-8", errors="ignore").splitlines() if log_file.exists() else []
+    return {**job_summary(job), "lines": lines[-500:]}
+
+
+@router.get("/jobs/{job_id}/stream")
+async def stream_job(job_id: str):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "任务不存在")
+
+    async def gen():
+        path = Path(job["log"])
+        pos = 0
+        buf = ""
+        while True:
+            if path.exists():
+                with path.open("r", encoding="utf-8", errors="ignore") as f:
+                    f.seek(pos)
+                    chunk = f.read()
+                    pos = f.tell()
+                text = buf + chunk
+                parts = text.split("\n")
+                buf = parts.pop()
+                for line in parts:
+                    if line.strip():
+                        yield f"data: {json.dumps({'line': line}, ensure_ascii=False)}\n\n"
+            if job["status"] in ("done", "error"):
+                if buf.strip():
+                    yield f"data: {json.dumps({'line': buf}, ensure_ascii=False)}\n\n"
+                payload = {"status": job["status"], "result": job["result"], "error": job["error"]}
+                yield f"event: done\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                break
+            await asyncio.sleep(0.2)
+
+    return StreamingResponse(gen(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 # --------------------------------------------------------------------------- #
@@ -213,6 +362,44 @@ def list_datasets():
     return out
 
 
+@router.get("/datasets/{name}/paths")
+def dataset_paths(name: str):
+    """Default input/output locations for the prep UI (relative + absolute)."""
+    name = safe_name(name)
+    base = dset(name)
+    cfg = load_config()
+    gsv = Path(cfg.get("root") or "")
+    uvr_root = (gsv / "output" / "uvr5_opt" / name) if cfg.get("root") else None
+
+    def entry(p: Path) -> dict:
+        return {"rel": rel_path(p), "abs": str(p)}
+
+    out = {
+        "dataset": {
+            "root": entry(base),
+            "raw": entry(base / "raw"),
+            "clean": entry(base / "clean"),
+            "sliced": entry(base / "sliced"),
+            "denoised": entry(base / "denoised"),
+            "asr": entry(base / "asr"),
+            "label": entry(base / "label.list"),
+            "nonlang": entry(base / "nonlang.list"),
+            "excluded": entry(base / "excluded.list"),
+        },
+        "uvr5": {
+            "root": entry(uvr_root) if uvr_root else None,
+            "final": entry(uvr_root / "final") if uvr_root else None,
+            "models": entry(uvr_root / "models") if uvr_root else None,
+            "chain": {
+                "vocal": entry(uvr_root / "1_vocal") if uvr_root else None,
+                "dereverb": entry(uvr_root / "2_dereverb") if uvr_root else None,
+                "deecho": entry(uvr_root / "3_deecho") if uvr_root else None,
+            },
+        },
+    }
+    return out
+
+
 @router.post("/datasets/{name}/upload")
 async def upload_raw(name: str, files: list[UploadFile] = File(...)):
     name = safe_name(name)
@@ -335,20 +522,23 @@ def uvr5_dataset(name: str, req: Uvr5Req):
             "--py", py_exe(cfg),
         ]
 
-    run = subprocess.run(cmd, capture_output=True, text=True, cwd=str(root), env=sub_env(cfg))
-    if run.returncode != 0:
-        raise HTTPException(500, f"UVR5 失败：{(run.stderr or run.stdout)[-1200:]}")
+    def worker(log):
+        code, out = run_stream(cmd, str(root), sub_env(cfg), log)
+        if code != 0:
+            raise RuntimeError(f"UVR5 失败：{out[-1200:]}")
+        cleaned = adopt_final(base, out_root / name / "final")
+        log(f"UVR5 完成：{len(cleaned)} 个 clean 人声 -> {rel_path(base / 'clean')}")
+        return {
+            "name": name,
+            "model": req.model or "chain",
+            "clean": len(cleaned),
+            "files": cleaned[:20],
+            "clean_dir": str(base / "clean"),
+            "chain_dir": str(out_root / name),
+            "cleared": ["sliced", "denoised", "asr", "label.list", "nonlang.list", "excluded.list"],
+        }
 
-    cleaned = adopt_final(base, out_root / name / "final")
-    return {
-        "name": name,
-        "model": req.model or "chain",
-        "clean": len(cleaned),
-        "files": cleaned[:20],
-        "clean_dir": str(base / "clean"),
-        "chain_dir": str(out_root / name),
-        "cleared": ["sliced", "denoised", "asr", "label.list", "nonlang.list", "excluded.list"],
-    }
+    return start_job("uvr5", name, worker)
 
 
 # Official webui slice defaults (threshold/min_length/min_interval/hop_size/
@@ -410,31 +600,36 @@ def slice_dataset(name: str, req: SliceReq):
 
     p = resolve_slice_params(req)
 
-    # a fresh slice pass invalidates everything derived from the old clips
-    clear_downstream(base)
-    sliced.mkdir(parents=True, exist_ok=True)
+    def worker(log):
+        # a fresh slice pass invalidates everything derived from the old clips
+        clear_downstream(base)
+        sliced.mkdir(parents=True, exist_ok=True)
+        log(f"输入：{rel_path(src)} -> 输出：{rel_path(sliced)}")
 
-    for i, f in enumerate(inp_files):
-        # official positional args:
-        # inp opt threshold min_length min_interval hop_size max_sil_kept
-        # _max alpha i_part all_part
-        cmd = [
-            py_exe(cfg), "-s", str(script_path(cfg, "slice")),
-            str(f), str(sliced),
-            str(p["threshold"]), str(p["min_length"]), str(p["min_interval"]),
-            str(p["hop_size"]), str(p["max_sil_kept"]), str(p["max_amp"]),
-            str(p["alpha"]), str(i), "1",
-        ]
-        r = subprocess.run(cmd, capture_output=True, text=True, cwd=cfg["root"], env=sub_env(cfg))
-        if r.returncode != 0:
-            raise HTTPException(500, f"切分失败：{(r.stderr or r.stdout)[-500:]}")
+        for i, f in enumerate(inp_files):
+            # official positional args:
+            # inp opt threshold min_length min_interval hop_size max_sil_kept
+            # _max alpha i_part all_part
+            cmd = [
+                py_exe(cfg), "-s", str(script_path(cfg, "slice")),
+                str(f), str(sliced),
+                str(p["threshold"]), str(p["min_length"]), str(p["min_interval"]),
+                str(p["hop_size"]), str(p["max_sil_kept"]), str(p["max_amp"]),
+                str(p["alpha"]), str(i), "1",
+            ]
+            code, out_text = run_stream(cmd, cfg["root"], sub_env(cfg), log)
+            if code != 0:
+                raise RuntimeError(f"切分失败：{out_text[-500:]}")
 
-    out = wavs_in(sliced)
-    meta = {"preset": req.preset, "params": p, "input": str(src), "count": len(out),
-            "files": [x.name for x in out[:50]]}
-    (base / "slice_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    return {"name": name, "preset": req.preset, "params": p, "sliced": len(out),
-            "files": [x.name for x in out[:20]]}
+        out = wavs_in(sliced)
+        meta = {"preset": req.preset, "params": p, "input": str(src), "count": len(out),
+                "files": [x.name for x in out[:50]]}
+        (base / "slice_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        log(f"切分完成：{len(out)} 段")
+        return {"name": name, "preset": req.preset, "params": p, "sliced": len(out),
+                "files": [x.name for x in out[:20]]}
+
+    return start_job("slice", name, worker)
 
 
 @router.post("/datasets/{name}/denoise")
@@ -453,32 +648,38 @@ def denoise_dataset(name: str):
     denoised = base / "denoised"
     if not wavs_in(sliced):
         raise HTTPException(400, "没有切分后的音频，请先切分")
-    if denoised.exists():
-        shutil.rmtree(denoised)
-    denoised.mkdir(parents=True, exist_ok=True)
 
     cmd = [
         py_exe(cfg), "-s", str(script_path(cfg, "denoise")),
         "-i", str(sliced), "-o", str(denoised), "-p", "float32",
     ]
-    run = subprocess.run(cmd, capture_output=True, text=True, cwd=cfg["root"], env=sub_env(cfg))
-    if run.returncode != 0:
-        raise HTTPException(500, f"降噪失败：{(run.stderr or run.stdout)[-600:]}")
-    out = wavs_in(denoised)
-    if not out:
-        raise HTTPException(500, f"降噪未产出文件：{(run.stdout or run.stderr)[-600:]}")
 
-    # labels derived from the old denoised set are no longer trustworthy
-    for sub in ("asr",):
-        d = base / sub
-        if d.exists():
-            shutil.rmtree(d)
-    for f in ("label.list", "nonlang.list", "excluded.list"):
-        pth = base / f
-        if pth.exists():
-            pth.unlink()
+    def worker(log):
+        if denoised.exists():
+            shutil.rmtree(denoised)
+        denoised.mkdir(parents=True, exist_ok=True)
+        log(f"输入：{rel_path(sliced)} -> 输出：{rel_path(denoised)}")
+        code, out_text = run_stream(cmd, cfg["root"], sub_env(cfg), log)
+        if code != 0:
+            raise RuntimeError(f"降噪失败：{out_text[-600:]}")
+        out = wavs_in(denoised)
+        if not out:
+            raise RuntimeError(f"降噪未产出文件：{out_text[-600:]}")
 
-    return {"name": name, "denoised": len(out), "sliced": len(wavs_in(sliced))}
+        # labels derived from the old denoised set are no longer trustworthy
+        for sub in ("asr",):
+            d = base / sub
+            if d.exists():
+                shutil.rmtree(d)
+        for f in ("label.list", "nonlang.list", "excluded.list"):
+            pth = base / f
+            if pth.exists():
+                pth.unlink()
+
+        log(f"降噪完成：{len(out)}/{len(wavs_in(sliced))} 个片段")
+        return {"name": name, "denoised": len(out), "sliced": len(wavs_in(sliced))}
+
+    return start_job("denoise", name, worker)
 
 
 class AsrReq(BaseModel):
@@ -500,51 +701,57 @@ def asr_dataset(name: str, req: AsrReq):
     asr_dir = base / "asr"
     if not wavs_in(inp_dir):
         raise HTTPException(400, f"{req.source}/ 没有音频，请先切分或降噪")
-    if asr_dir.exists():
-        shutil.rmtree(asr_dir)
-    asr_dir.mkdir(parents=True, exist_ok=True)
 
     cmd = [
         py_exe(cfg), "-s", str(script_path(cfg, "asr")),
         "-i", str(inp_dir), "-o", str(asr_dir),
         "-s", req.size, "-l", req.lang, "-p", req.precision,
     ]
-    run = subprocess.run(cmd, capture_output=True, text=True, cwd=cfg["root"], env=sub_env(cfg))
-    if run.returncode != 0:
-        raise HTTPException(500, f"ASR 失败：{(run.stderr or run.stdout)[-600:]}")
 
-    # official ASR writes <basename>.list into asr_dir
-    lists = sorted(asr_dir.glob("*.list"))
-    if not lists:
-        raise HTTPException(500, f"ASR 未生成 .list 标注文件：{(run.stderr or run.stdout)[-600:]}")
-    lines = []
-    for lp in lists:
-        lines += [x for x in lp.read_text(encoding="utf-8", errors="ignore").splitlines() if x.strip()]
+    def worker(log):
+        if asr_dir.exists():
+            shutil.rmtree(asr_dir)
+        asr_dir.mkdir(parents=True, exist_ok=True)
+        log(f"输入：{rel_path(inp_dir)} -> 输出：{rel_path(asr_dir)}")
+        code, out_text = run_stream(cmd, cfg["root"], sub_env(cfg), log)
+        if code != 0:
+            raise RuntimeError(f"ASR 失败：{out_text[-600:]}")
 
-    # empty transcript = non-language candidate; keep it out of label.list
-    labeled, nonlang = [], []
-    for line in lines:
-        parts = line.split("|", 3)
-        text = parts[3].strip() if len(parts) == 4 else ""
-        if text:
-            labeled.append("|".join(parts))
-        else:
-            nonlang.append(parts[0])
+        # official ASR writes <basename>.list into asr_dir
+        lists = sorted(asr_dir.glob("*.list"))
+        if not lists:
+            raise RuntimeError(f"ASR 未生成 .list 标注文件：{out_text[-600:]}")
+        lines = []
+        for lp in lists:
+            lines += [x for x in lp.read_text(encoding="utf-8", errors="ignore").splitlines() if x.strip()]
 
-    merged = base / "label.list"
-    merged.write_text("\n".join(labeled) + ("\n" if labeled else ""), encoding="utf-8")
-    nonlang_file = base / "nonlang.list"
-    nonlang_file.write_text("\n".join(nonlang) + ("\n" if nonlang else ""), encoding="utf-8")
-    excluded_file = base / "excluded.list"
-    if excluded_file.exists():
-        excluded_file.unlink()
-    (base / "asr_meta.json").write_text(json.dumps({
-        "source": req.source, "backend": "official funasr_asr.py",
-        "lang": req.lang, "label_lines": len(labeled), "nonlang_lines": len(nonlang),
-    }, ensure_ascii=False, indent=2), encoding="utf-8")
+        # empty transcript = non-language candidate; keep it out of label.list
+        labeled, nonlang = [], []
+        for line in lines:
+            parts = line.split("|", 3)
+            text = parts[3].strip() if len(parts) == 4 else ""
+            if text:
+                labeled.append("|".join(parts))
+            else:
+                nonlang.append(parts[0])
 
-    return {"name": name, "source": req.source, "label": str(merged),
-            "lines": len(labeled), "nonlang": len(nonlang)}
+        merged = base / "label.list"
+        merged.write_text("\n".join(labeled) + ("\n" if labeled else ""), encoding="utf-8")
+        nonlang_file = base / "nonlang.list"
+        nonlang_file.write_text("\n".join(nonlang) + ("\n" if nonlang else ""), encoding="utf-8")
+        excluded_file = base / "excluded.list"
+        if excluded_file.exists():
+            excluded_file.unlink()
+        (base / "asr_meta.json").write_text(json.dumps({
+            "source": req.source, "backend": "official funasr_asr.py",
+            "lang": req.lang, "label_lines": len(labeled), "nonlang_lines": len(nonlang),
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        log(f"ASR 完成：{len(labeled)} 行文字标注，{len(nonlang)} 条空文本记入 nonlang.list")
+        return {"name": name, "source": req.source, "label": str(merged),
+                "lines": len(labeled), "nonlang": len(nonlang)}
+
+    return start_job("asr", name, worker)
 
 
 @router.get("/datasets/{name}/label")

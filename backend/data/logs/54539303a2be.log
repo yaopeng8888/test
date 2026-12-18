@@ -1,0 +1,22 @@
+$ "C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits\.venv\Scripts\python.exe" "C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits\uvr5_pipeline.py" "C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\voice-studio\backend\data\datasets\stream-test\raw" "--name" "stream-test" "--out" "C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits\output\uvr5_opt" "--py" "C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits\.venv\Scripts\python.exe" "--single" "--model" "HP2_all_vocals"
+=== SINGLE MODEL: HP2_all_vocals (input: C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\voice-studio\backend\data\datasets\stream-test\raw) ===
+=== STEP: HP2_all_vocals ===
+loading model: HP2_all_vocals
+model loaded: HP2_all_vocals
+processing: sample_output.wav
+  0%|          | 0/4 [00:00<?, ?it/s]
+ 25%|██▌       | 1/4 [00:15<00:47, 15.91s/it]
+ 75%|███████▌  | 3/4 [00:16<00:04,  4.16s/it]
+100%|██████████| 4/4 [00:16<00:00,  4.02s/it]
+OK sample_output.wav
+processing: sample_output_1.wav
+  0%|          | 0/4 [00:00<?, ?it/s]
+ 25%|██▌       | 1/4 [00:00<00:00,  5.93it/s]
+ 75%|███████▌  | 3/4 [00:00<00:00, 12.28it/s]
+100%|██████████| 4/4 [00:00<00:00, 12.42it/s]
+OK sample_output_1.wav
+STEP DONE HP2_all_vocals
+DONE: 2 clean vocal files -> C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits\output\uvr5_opt\stream-test\final
+   sample_output.wav
+   sample_output_1.wav
+UVR5 完成：2 个 clean 人声 -> projects/voice-studio/backend/data/datasets/stream-test/clean

@@ -384,3 +384,33 @@
   width: 100%;
   height: 28px;
 }
+.path-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 4px 0 10px;
+  padding: 6px 8px;
+  background: #13161a;
+  border: 1px solid #262b32;
+  border-radius: 5px;
+  font-size: 11px;
+  color: #8b95a1;
+}
+.path-line b {
+  color: #9aa3ad;
+  font-weight: 600;
+  margin-right: 2px;
+}
+.path-line code {
+  background: #1d2229;
+  color: #cbd5e1;
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-family: Consolas, monospace;
+  font-size: 11px;
+  word-break: break-all;
+}
+.path-line .arrow {
+  color: #5c6570;
+}
