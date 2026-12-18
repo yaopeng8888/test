@@ -56,13 +56,16 @@ from vr import AudioPre, AudioPreDeEcho
 ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True)
 ap.add_argument("--inp", required=True)
-ap.add_argument("--out", required=True)
+ap.add_argument("--vocal-out", required=True)
+ap.add_argument("--other-out", required=True)
 a = ap.parse_args()
 
 model_name = a.model
 inp = clean_path(a.inp)
-out = clean_path(a.out)
-os.makedirs(out, exist_ok=True)
+vocal_out = clean_path(a.vocal_out)
+other_out = clean_path(a.other_out)
+os.makedirs(vocal_out, exist_ok=True)
+os.makedirs(other_out, exist_ok=True)
 weight_root = os.path.join(GSV, "tools", "uvr5", "uvr5_weights")
 device = "cuda"
 is_half = True
@@ -92,14 +95,16 @@ for p in paths:
         info = _ff.probe(p, cmd="ffprobe")
         st = info["streams"][0]
         if not (st.get("channels") == 2 and st.get("sample_rate") == "44100"):
-            work = os.path.join(os.environ.get("TEMP", out), os.path.basename(p) + ".reformat.wav")
+            work = os.path.join(os.environ.get("TEMP", vocal_out), os.path.basename(p) + ".reformat.wav")
             import subprocess as _sp
             _sp.run(['ffmpeg', '-i', p, '-vn', '-acodec', 'pcm_s16le', '-ac', '2', '-ar', '44100', work, '-y'],
                     stdout=_sp.DEVNULL, stderr=_sp.DEVNULL, check=True)
     except Exception:
         work = p
     try:
-        pre._path_audio_(work, out, out, fmt, False)
+        # Official webui order (ins_root, vocal_root) works for every model class:
+        # AudioPreDeEcho swaps its parameter names internally.
+        pre._path_audio_(work, other_out, vocal_out, fmt, False)
         print("OK", os.path.basename(p), flush=True)
     except Exception as e:
         print("FAIL", os.path.basename(p), repr(e), flush=True)
@@ -111,14 +116,15 @@ print("STEP DONE", model_name, flush=True)
 '''
 
 
-def run_step(model, inp, out, py):
+def run_step(model, inp, vocal_out, other_out, py):
     script = os.path.join(HERE, ".uvr_step.py")
     with open(script, "w", encoding="utf-8") as f:
         f.write(RUNNER.format(gsv=GSV.replace("\\", "\\\\")))
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     env["MPLCONFIGDIR"] = os.path.join(GSV, ".mpl")
-    cmd = [py, script, "--model", model, "--inp", inp, "--out", out]
+    cmd = [py, script, "--model", model, "--inp", inp,
+           "--vocal-out", vocal_out, "--other-out", other_out]
     print(f"\n=== STEP: {model} ===", flush=True)
     r = subprocess.run(cmd, env=env, cwd=GSV)
     if r.returncode != 0:
@@ -189,12 +195,18 @@ def stage(src_files, dst_dir):
     return out
 
 
+def slugify(name):
+    return "".join(c if (c.isalnum() or c in "-_.") else "_" for c in name) or "model"
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("inp")
     ap.add_argument("--name", default="", help="dataset name; default = input folder name")
     ap.add_argument("--out", default=DEFAULT_OUT)
     ap.add_argument("--py", default=os.path.join(GSV, ".venv", "Scripts", "python.exe"))
+    ap.add_argument("--single", action="store_true", help="run one model instead of the 3-step chain")
+    ap.add_argument("--model", default="", help="model name for --single")
     args = ap.parse_args()
 
     inp = os.path.abspath(args.inp)
@@ -218,59 +230,104 @@ def main():
     for d in (d_raw, d1, d2, d3, d_stage, d_final):
         os.makedirs(d, exist_ok=True)
 
-    # untouched copy of inputs (audit / re-run)
+    def publish_final(vocal_files):
+        if os.path.isdir(d_final):
+            shutil.rmtree(d_final)
+        os.makedirs(d_final)
+        finals = []
+        for f in vocal_files:
+            dst = os.path.join(d_final, base_of(f) + ".wav")
+            shutil.copy2(f, dst)
+            finals.append(dst)
+        return finals
+
+    # ------------------------------------------------------------------ #
+    # single-model mode (official WebUI style: pick one model, pick input)
+    # ------------------------------------------------------------------ #
+    if args.single:
+        if not args.model:
+            print("--single requires --model")
+            sys.exit(1)
+        slug = slugify(args.model)
+        mdir = os.path.join(dset, "models", slug)
+        if os.path.isdir(mdir):
+            shutil.rmtree(mdir)
+        vocal_dir = os.path.join(mdir, "vocals")
+        other_dir = os.path.join(mdir, "other")
+        os.makedirs(vocal_dir)
+        os.makedirs(other_dir)
+        print(f"\n=== SINGLE MODEL: {args.model} (input: {inp}) ===", flush=True)
+        run_step(args.model, inp, vocal_dir, other_dir, args.py)
+        vocals = list_audio(vocal_dir)
+        if not vocals:
+            print("model produced no vocal output in", vocal_dir)
+            sys.exit(2)
+        finals = publish_final(vocals)
+        meta = {
+            "dataset": ds,
+            "mode": "single",
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "model": args.model,
+            "input": inp,
+            "inputs": [os.path.basename(f) for f in inputs],
+            "final": [os.path.basename(f) for f in finals],
+            "layout": {
+                "models/<model>/vocals": "model vocal output (kept)",
+                "models/<model>/other": "model residual",
+                "final": "clean vocal, canonical name = original basename",
+            },
+        }
+        with open(os.path.join(mdir, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
+        print(f"\nDONE: {len(finals)} clean vocal files -> {d_final}")
+        for f in finals:
+            print("  ", os.path.basename(f))
+        return
+
+    # ------------------------------------------------------------------ #
+    # recommended 3-step chain
+    # ------------------------------------------------------------------ #
+    # fresh run: drop previous intermediate outputs and re-copy inputs
+    for d in (d1, d2, d3):
+        if os.path.isdir(d):
+            shutil.rmtree(d)
+        os.makedirs(d)
+    if os.path.isdir(d_raw):
+        shutil.rmtree(d_raw)
+    os.makedirs(d_raw)
     for f in inputs:
         shutil.copy2(f, os.path.join(d_raw, os.path.basename(f)))
 
     # step 1: vocal extraction (raw -> 1_vocal)
-    run_step(MODEL_1, d_raw, d1, args.py)
-    v1 = split_outputs(
-        d1,
-        lambda b: "vocals" in b.lower() and "other" not in b.lower(),
-        os.path.join(d1, "vocals"),
-        os.path.join(d1, "other"),
-    )
+    run_step(MODEL_1, d_raw, os.path.join(d1, "vocals"), os.path.join(d1, "other"), args.py)
+    v1 = list_audio(os.path.join(d1, "vocals"))
     if not v1:
-        print("step1 produced no *_vocals.wav in", d1)
+        print("step1 produced no vocal files in", d1)
         sys.exit(2)
 
     # step 2: dereverb (canonical-named 1_vocal -> 2_dereverb)
     in2_dir = os.path.join(d_stage, "step2_in")
     stage(v1, in2_dir)
-    run_step(MODEL_2, in2_dir, d2, args.py)
-    v2 = split_outputs(
-        d2,
-        lambda b: "main_vocal" in b.lower(),
-        os.path.join(d2, "vocals"),
-        os.path.join(d2, "other"),
-    )
+    run_step(MODEL_2, in2_dir, os.path.join(d2, "vocals"), os.path.join(d2, "other"), args.py)
+    v2 = list_audio(os.path.join(d2, "vocals"))
     if not v2:
-        print("step2 produced no *_main_vocal.wav in", d2)
+        print("step2 produced no vocal files in", d2)
         sys.exit(3)
 
     # step 3: de-echo aggressive (canonical-named 2_dereverb -> 3_deecho)
     in3_dir = os.path.join(d_stage, "step3_in")
     stage(v2, in3_dir)
-    run_step(MODEL_3, in3_dir, d3, args.py)
-    v3 = split_outputs(
-        d3,
-        lambda b: b.lower().startswith("vocal_"),
-        os.path.join(d3, "vocals"),
-        os.path.join(d3, "other"),
-    )
+    run_step(MODEL_3, in3_dir, os.path.join(d3, "vocals"), os.path.join(d3, "other"), args.py)
+    v3 = list_audio(os.path.join(d3, "vocals"))
     if not v3:
-        print("step3 produced no vocal_*.wav in", d3)
+        print("step3 produced no vocal files in", d3)
         sys.exit(4)
 
-    # final: canonical name = original basename
-    finals = []
-    for f in v3:
-        dst = os.path.join(d_final, base_of(f) + ".wav")
-        shutil.copy2(f, dst)
-        finals.append(dst)
+    finals = publish_final(v3)
 
     meta = {
         "dataset": ds,
+        "mode": "chain",
         "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "models": {"1_vocal": MODEL_1, "2_dereverb": MODEL_2, "3_deecho": MODEL_3},
         "agg": 10,

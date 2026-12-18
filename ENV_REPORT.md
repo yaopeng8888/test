@@ -87,10 +87,17 @@ HF_HOME=<GSV>/.cache/huggingface
 
 手动跑官方脚本时也要设这两个环境变量，否则模型下载会报 `WinError 5`。
 
+**UVR5 模型选择（2026-12-18 补）**：`uvr5_pipeline.py` 新增单模型模式
+`--single --model <name>`，输入可选数据集 `raw/` 或 `clean/`，输出到
+`output/uvr5_opt/<dataset>/models/<model>/{vocals,other}`；`final/` 仍用原始文件名。
+runner 按官方顺序 `_path_audio_(input, other_dir, vocal_dir)` 传参，各模型输出直接落到
+vocals/other 两个目录，不再靠文件名猜。一键三步流程保留，内部也改为这套目录传参。
+
 **实测**：
 - 切分 9.6s 样本：语音预设 2 段，非语言预设 5 段（含 0.41s 轻声片段）
 - ASR 5 段耗时 114s（含首次模型加载），4 段有文字、1 段空文本（自动进 `nonlang.list`）
 - 降噪 5 段耗时 66s，输出 16 kHz 单声道
+- UVR5 单模型 HP2 处理 18 MB mp3 成功；一键三步处理 9.6s 样本耗时 92s
 
 **非语言切分预设**（`gsv_api.py` 的 `SLICE_PRESETS`）：
 
