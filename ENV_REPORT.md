@@ -93,6 +93,9 @@ HF_HOME=<GSV>/.cache/huggingface
 runner 按官方顺序 `_path_audio_(input, other_dir, vocal_dir)` 传参，各模型输出直接落到
 vocals/other 两个目录，不再靠文件名猜。一键三步流程保留，内部也改为这套目录传参。
 
+runner 另外增加了 `loading model` / `model loaded` / `processing: <file>` 逐文件日志，
+并用 `python -u` 启动，方便 Voice Studio 通过流式任务显示进度。
+
 **实测**：
 - 切分 9.6s 样本：语音预设 2 段，非语言预设 5 段（含 0.41s 轻声片段）
 - ASR 5 段耗时 114s（含首次模型加载），4 段有文字、1 段空文本（自动进 `nonlang.list`）

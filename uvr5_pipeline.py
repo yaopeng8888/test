@@ -72,6 +72,7 @@ is_half = True
 agg = 10
 fmt = "wav"
 
+print("loading model:", model_name, flush=True)
 if model_name == "onnx_dereverb_By_FoxJoy":
     pre = MDXNetDereverb(15)
 elif "roformer" in model_name.lower():
@@ -83,11 +84,13 @@ else:
     cls = AudioPre if "DeEcho" not in model_name else AudioPreDeEcho
     pre = cls(agg=agg, model_path=os.path.join(weight_root, model_name + ".pth"),
               device=device, is_half=is_half)
+print("model loaded:", model_name, flush=True)
 
 paths = [os.path.join(inp, n) for n in os.listdir(inp)]
 for p in paths:
     if not os.path.isfile(p):
         continue
+    print("processing:", os.path.basename(p), flush=True)
     work = p
     try:
         # official flow: reformat to 44100Hz stereo before processing
@@ -123,7 +126,7 @@ def run_step(model, inp, vocal_out, other_out, py):
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     env["MPLCONFIGDIR"] = os.path.join(GSV, ".mpl")
-    cmd = [py, script, "--model", model, "--inp", inp,
+    cmd = [py, "-u", script, "--model", model, "--inp", inp,
            "--vocal-out", vocal_out, "--other-out", other_out]
     print(f"\n=== STEP: {model} ===", flush=True)
     r = subprocess.run(cmd, env=env, cwd=GSV)
