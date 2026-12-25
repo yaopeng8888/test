@@ -102,6 +102,19 @@ runner 另外增加了 `loading model` / `model loaded` / `processing: <file>` �
 - 降噪 5 段耗时 66s，输出 16 kHz 单声道
 - UVR5 单模型 HP2 处理 18 MB mp3 成功；一键三步处理 9.6s 样本耗时 92s
 
+**onnxruntime-gpu（2026-12-25 补）**：
+- 原 `onnxruntime 1.32.0`（CPU）已卸载，换成 `onnxruntime-gpu 1.26.0` + `flatbuffers 26.12.11`
+- 选择 1.26.0 的原因：这是最后一个支持 **CUDA 12** 的版本；1.27.0 起改为 CUDA 13，
+  而本环境 torch 是 `2.11.0+cu128`
+- 实测 CUDA provider 可用，会话创建成功：
+  `['TensorrtExecutionProvider', 'CUDAExecutionProvider', 'CPUExecutionProvider']`
+- CUDA 首次推理有约 51s 的 kernel/编译初始化；同一会话后续约 0.4s/次
+  （同一模型同样输入，CPU provider 约 3.2s/次）
+- 2 分钟音频的 onnx_dereverb 端到端：8 chunks，约 100s tqdm / 116.9s wall，
+  包含首次 51s 初始化；CPU 侧的 STFT/ISTFT 仍在，所以不是所有环节都搬到 GPU
+- 22 分钟完整 UVR5 链路尚未用 GPU 版重新压测；不要直接把之前的 24 分钟乘以某个系数
+- CUDA 推理时显存约 5.7 GB（8 GB 卡），短时与其他模型并行需注意显存
+
 **非语言切分预设**（`gsv_api.py` 的 `SLICE_PRESETS`）：
 
 | 参数 | 语音 | 非语言 |
