@@ -250,8 +250,8 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
                 ))}
               </select>
             </div>
-            <div><label>参考音频</label><input className="full" value={refAudio} onChange={(e) => setRefAudio(e.target.value)} placeholder="常态参考 wav 路径" /></div>
-            <div><label>参考文本</label><input className="full" value={promptText} onChange={(e) => setPromptText(e.target.value)} /></div>
+            <div><label>参考音频（必填）</label><input className="full" value={refAudio} onChange={(e) => setRefAudio(e.target.value)} placeholder="常态参考 wav 路径（建议 3–10 秒）" /></div>
+            <div><label>参考文本（必填）</label><input className="full" value={promptText} onChange={(e) => setPromptText(e.target.value)} placeholder="与参考音频逐字对应的文字" /></div>
             <div><label>耳语参考</label><input className="full" value={whisperRef} onChange={(e) => setWhisperRef(e.target.value)} /></div>
             <div><label>耳语参考文本</label><input className="full" value={whisperPrompt} onChange={(e) => setWhisperPrompt(e.target.value)} /></div>
           </div>

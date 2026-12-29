@@ -85,16 +85,23 @@ export default function App() {
   const hydrated = useRef(false)
 
   const selected = clips.find((c) => c.id === selectedId) || null
+  const voiceEntries = Object.entries(voices)
+  const currentVoice = voices[voiceKey]
+  const voiceUsable = Boolean(currentVoice?.ref_audio_path)
 
   const refreshVoices = useCallback(() => {
     getVoices()
       .then((v) => {
         setVoices(v)
         const keys = Object.keys(v)
-        if (keys.length && !v[voiceKey]) setVoiceKey(keys[0])
+        setVoiceKey((prev) => {
+          if (prev && v[prev]?.ref_audio_path) return prev
+          const usable = keys.find((k) => v[k].ref_audio_path)
+          return usable || keys[0] || prev
+        })
       })
       .catch(() => {})
-  }, [voiceKey])
+  }, [])
 
   useEffect(() => {
     getHealth().then((h) => setEngine(h.engine)).catch(() => setEngine('offline'))
@@ -369,6 +376,22 @@ export default function App() {
           <div className="app">
             <header className="topbar">
               <div className="brand">Voice Studio <span className="ver">v0.1 · 时间线</span></div>
+              <span className="divider" />
+              <span className="engine">音色</span>
+              <select
+                value={voiceKey}
+                onChange={(e) => setVoiceKey(e.target.value)}
+                disabled={!voiceEntries.length}
+                title={currentVoice
+                  ? (currentVoice.ref_audio_path || '缺少参考音频，无法推理')
+                  : '音色库为空'}
+              >
+                {voiceEntries.map(([key, v]) => (
+                  <option key={key} value={key} disabled={!v.ref_audio_path}>
+                    {v.name || key}{v.ref_audio_path ? '' : '（缺参考音频）'}
+                  </option>
+                ))}
+              </select>
               <div className="spacer" />
               <button onClick={newProject}>新建</button>
               <button onClick={() => { void refreshProjects(); setShowOpen(true) }}>打开</button>
@@ -388,6 +411,11 @@ export default function App() {
               <aside className="panel">
                 <div className="panel-title">工程</div>
                 <input className="name-input" value={name} onChange={(e) => setName(e.target.value)} />
+                {voiceKey && !voiceUsable && (
+                  <div className="hint" style={{ color: '#fbbf24' }}>
+                    当前音色缺少参考音频，无法推理。请到「模型训练」页填写参考音频并重新注册。
+                  </div>
+                )}
                 <div className="panel-title" style={{ marginTop: 12 }}>台本</div>
                 <textarea value={script} onChange={(e) => setScript(e.target.value)} spellCheck={false} />
                 <div className="hint">

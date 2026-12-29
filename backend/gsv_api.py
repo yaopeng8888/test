@@ -1345,6 +1345,12 @@ def register_model(req: RegisterReq):
     name = safe_name(req.voice)
     if not Path(req.sovits).exists() or not Path(req.gpt).exists():
         raise HTTPException(400, "模型文件不存在")
+    if not req.ref_audio.strip():
+        raise HTTPException(400, "参考音频必填：GPT-SoVITS 推理需要参考音频")
+    if not Path(req.ref_audio).is_file():
+        raise HTTPException(400, f"参考音频不存在：{req.ref_audio}")
+    if not req.prompt_text.strip():
+        raise HTTPException(400, "参考文本必填：需要与参考音频对应的文字")
     voices[name] = {
         "name": name,
         "sovits_path": req.sovits,
