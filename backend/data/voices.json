@@ -7,27 +7,5 @@
     "text_lang": "zh",
     "whisper_ref_audio_path": "",
     "whisper_prompt_text": ""
-  },
-  "gali": {
-    "name": "gali",
-    "sovits_path": "C:\\Users\\YOGA7P\\Desktop\\yp\\dsh_work\\projects\\gpt-sovits\\SoVITS_weights_v2\\gali_e2_s320.pth",
-    "gpt_path": "C:\\Users\\YOGA7P\\Desktop\\yp\\dsh_work\\projects\\gpt-sovits\\GPT_weights_v2\\gali-e1.ckpt",
-    "ref_audio_path": "C:\\Users\\YOGA7P\\Desktop\\yp\\dsh_work\\projects\\voice-studio\\backend\\data\\datasets\\gali\\sliced\\一.mp3_0008842560_0008940160.wav",
-    "prompt_text": "再聊下去的话，就真的会晚了哦。",
-    "prompt_lang": "zh",
-    "text_lang": "zh",
-    "whisper_ref_audio_path": "",
-    "whisper_prompt_text": ""
-  },
-  "咖喱 -test1": {
-    "name": "咖喱 -test1",
-    "sovits_path": "C:\\Users\\YOGA7P\\Desktop\\yp\\dsh_work\\projects\\gpt-sovits\\SoVITS_weights_v2\\gali_e2_s320.pth",
-    "gpt_path": "C:\\Users\\YOGA7P\\Desktop\\yp\\dsh_work\\projects\\gpt-sovits\\GPT_weights_v2\\gali-e1.ckpt",
-    "ref_audio_path": "C:\\Users\\YOGA7P\\Desktop\\yp\\dsh_work\\projects\\voice-studio\\backend\\data\\datasets\\gali\\sliced\\一.mp3_0008842560_0008940160.wav",
-    "prompt_text": "再聊下去的话，就真的会晚了哦。",
-    "prompt_lang": "zh",
-    "text_lang": "zh",
-    "whisper_ref_audio_path": "",
-    "whisper_prompt_text": ""
   }
 }
