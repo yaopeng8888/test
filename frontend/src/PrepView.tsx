@@ -225,14 +225,17 @@ export default function PrepView() {
   async function runUvr5(single: boolean) {
     if (!selected) { setLog('请先选择数据集'); return }
     if (single && !uvrModel) { setLog('请选择 UVR5 模型'); return }
-    const what = single ? `模型 ${uvrModel}（输入 ${uvrSource}/）` : '一键推荐三步（人声 → 去混响 → 去回声）'
-    const impact = single
-      ? `只处理已勾选的 ${uvrSelectedFiles.length} 个文件，其他文件及其切分/ASR/标注不会清空。`
-      : '会重新生成全部 clean 人声，并清空下游切分/降噪/ASR/标注。'
-    if (!window.confirm(`${what}\n${impact}\n\n继续？`)) return
     if (single && !uvrSelectedFiles.length) { setLog('请至少勾选一个素材文件'); return }
+    const selectedCount = uvrSelectedFiles.length
+    const what = single
+      ? `模型 ${uvrModel}（输入 ${uvrSource}/，已勾选 ${selectedCount} 个）`
+      : `一键推荐三步（输入 ${uvrSource}/，${selectedCount ? `仅已勾选的 ${selectedCount} 个` : '全部文件'}）`
+    const impact = selectedCount
+      ? `只处理已勾选的 ${selectedCount} 个文件，其他文件及其切分/ASR/标注不会清空。`
+      : '会处理当前输入目录的全部文件，并清空下游切分/降噪/ASR/标注。'
+    if (!window.confirm(`${what}\n${impact}\n\n继续？`)) return
     await runJob(`/datasets/${encodeURIComponent(selected)}/uvr5`,
-      single ? { model: uvrModel, source: uvrSource, files: uvrSelectedFiles } : {}, `UVR5：${what}`)
+      { model: single ? uvrModel : '', source: uvrSource, files: uvrSelectedFiles }, `UVR5：${what}`)
   }
 
   async function runSlice() {
@@ -363,7 +366,7 @@ export default function PrepView() {
               <option value="clean">clean/ 当前人声</option>
             </select>
           </div>
-          <div className="hint">单模型素材选择（不勾选不会处理，也不会清空其他文件的切分、ASR 或标注）</div>
+          <div className="hint">勾选文件后，单模型和一键三步都只处理勾选的文件；不勾选时，一键三步会处理整个输入目录（单模型必须先勾选）。</div>
           <div className="row" style={{ flexWrap: 'wrap', maxHeight: 180, overflowY: 'auto' }}>
             <button disabled={!uvrFiles.length} onClick={() => setUvrSelectedFiles(uvrFiles)}>全选</button>
             <button disabled={!uvrSelectedFiles.length} onClick={() => setUvrSelectedFiles([])}>清空选择</button>
@@ -374,9 +377,11 @@ export default function PrepView() {
             {!uvrFiles.length && <span className="hint">当前输入目录没有音频</span>}
           </div>
           <div className="row">
-            <button className="primary" style={{ width: 'auto', marginTop: 0 }} disabled={busy || !selected}
+            <button className="primary" style={{ width: 'auto', marginTop: 0 }} disabled={busy || !selected || !uvrSelectedFiles.length}
               onClick={() => void runUvr5(true)}>运行所选模型</button>
-            <button disabled={busy || !selected} onClick={() => void runUvr5(false)}>一键推荐三步</button>
+            <button disabled={busy || !selected} onClick={() => void runUvr5(false)}>
+              {uvrSelectedFiles.length ? '一键三步（仅所选）' : '一键推荐三步（全部）'}
+            </button>
             <span className="hint" style={{ margin: 0 }}>
               当前 clean：{cur?.clean ?? 0} 个
             </span>

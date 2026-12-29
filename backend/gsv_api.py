@@ -587,43 +587,41 @@ def uvr5_dataset(name: str, req: Uvr5Req):
     root = Path(cfg["root"])
     out_root = root / "output" / "uvr5_opt"
 
-    if req.model:
-        if req.source not in ("raw", "clean"):
-            raise HTTPException(400, "source 只能是 raw 或 clean")
-        src = base / req.source
-        if not wavs_in(src):
-            raise HTTPException(400, f"{req.source}/ 没有音频")
-        selected = req.files
-        if not selected:
-            raise HTTPException(400, "单模型处理必须先勾选至少一个素材文件")
+    if req.source not in ("raw", "clean"):
+        raise HTTPException(400, "source 只能是 raw 或 clean")
+    src = base / req.source
+    if not wavs_in(src):
+        raise HTTPException(400, f"{req.source}/ 没有音频")
+    if req.model and not req.files:
+        raise HTTPException(400, "单模型处理必须先勾选至少一个素材文件")
+
+    selected = req.files
+    temp_src = None
+    if selected:
         allowed = {p.name: p for p in wavs_in(src)}
         if any(Path(x).name != x or x not in allowed for x in selected):
             raise HTTPException(400, "files 含有不属于输入目录的文件")
-        if not selected:
-            raise HTTPException(400, "请至少选择一个音频文件")
         temp_src = Path(tempfile.mkdtemp(prefix="uvr5_selected_", dir=str(out_root)))
         for filename in selected:
             shutil.copy2(allowed[filename], temp_src / filename)
         run_src = temp_src
-        cmd = [
-            py_exe(cfg), str(script_path(cfg, "uvr5")), str(run_src),
-            "--name", name, "--out", str(out_root),
-            "--py", py_exe(cfg),
-            "--single", "--model", req.model,
-        ]
     else:
-        raw = base / "raw"
-        if not wavs_in(raw):
-            raise HTTPException(400, "没有原始素材，请先上传")
-        cmd = [
-            py_exe(cfg), str(script_path(cfg, "uvr5")), str(raw),
-            "--name", name, "--out", str(out_root),
-            "--py", py_exe(cfg),
-        ]
+        run_src = src
+
+    cmd = [
+        py_exe(cfg), str(script_path(cfg, "uvr5")), str(run_src),
+        "--name", name, "--out", str(out_root),
+        "--py", py_exe(cfg),
+    ]
+    if req.model:
+        cmd += ["--single", "--model", req.model]
 
     def worker(log):
-        if req.model:
-            log(f"单模型选中文件（{len(req.files)}）：{', '.join(req.files)}")
+        mode_label = "单模型" if req.model else "一键三步"
+        if req.files:
+            log(f"{mode_label}选中文件（{len(req.files)}）：{', '.join(req.files)}")
+        else:
+            log(f"{mode_label}处理全部输入：{req.source}/")
         code, out = run_stream(cmd, str(root), sub_env(cfg), log)
         if code != 0:
             raise RuntimeError(f"UVR5 失败：{out[-1200:]}")

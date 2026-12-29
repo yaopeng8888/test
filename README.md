@@ -67,6 +67,7 @@ cd C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits
 - UVR5 模型列表扫描 `tools/uvr5/uvr5_weights/`，与官方 WebUI 规则一致：
   `HP2_all_vocals`、`HP5_only_main_vocal`、`model_bs_roformer...`、`onnx_dereverb_By_FoxJoy`、
   `VR-DeEchoAggressive / Normal / DeReverb`
+- UVR5 单模型模式和“一键推荐三步”都会遵守勾选：勾选后只处理选中的文件；不勾选时一键三步才处理整个输入目录（单模型必须先勾选）
 - UVR5 单模型模式输入可选 `raw/` 或当前 `clean/`，可以按官方推荐逐步手动跑：
   人声分离 → 去混响 → 去延迟
 - 文本标注页逐句显示 `sliced/`（或 `denoised/`）片段，可试听、改字、标「非语言」或「排除」
