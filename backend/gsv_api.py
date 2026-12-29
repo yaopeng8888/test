@@ -1228,6 +1228,21 @@ def train_start(req: TrainReq):
     })
     (base / "s2.json").write_text(json.dumps(s2_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    # The official s2 trainer saves intermediate G/D checkpoints under
+    # data.exp_dir/logs_s2_<version>, then exports the final voice weight to
+    # save_weight_dir. savee() catches its own exception, so a missing
+    # directory silently loses the final SoVITS weight. Make sure all output
+    # directories exist before either trainer starts.
+    for d in (
+        Path(s1_data.get("output_dir") or ""),
+        Path(s2_data.get("data", {}).get("exp_dir") or ""),
+        Path(s2_data.get("save_weight_dir") or ""),
+        Path(s2_data.get("s2_ckpt_dir") or ""),
+        Path(s2_data.get("data", {}).get("exp_dir") or "") / f"logs_s2_{req.version}",
+    ):
+        if str(d) not in ("", "."):
+            d.mkdir(parents=True, exist_ok=True)
+
     s1, s2 = build_train_commands(cfg, req, base)
 
     def runner():
