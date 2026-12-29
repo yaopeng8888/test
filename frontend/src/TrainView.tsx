@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useState } from 'react'
 
-type Model = { path: string; name: string; size: number }
+type Model = {
+  path: string; name: string; size: number
+  kind: 'sovits' | 'gpt'
+  folder: string
+  mtime?: number
+}
 type Status = { running: boolean; pid: number | null; cmd: string; returncode: number | null; log_size: number }
 type PrepJob = { job_id: string }
 
@@ -42,6 +47,20 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
   const [whisperRef, setWhisperRef] = useState('')
   const [whisperPrompt, setWhisperPrompt] = useState('')
 
+  const sovitsModels = models.filter((m) => m.kind === 'sovits')
+  const gptModels = models.filter((m) => m.kind === 'gpt')
+
+  // Keep each dropdown pointing at an existing model: default to the newest
+  // one of the right kind, and never let a stale path survive a refresh.
+  useEffect(() => {
+    if (!sovitsModels.some((m) => m.path === sovits)) {
+      setSovits(sovitsModels[0]?.path || '')
+    }
+    if (!gptModels.some((m) => m.path === gpt)) {
+      setGpt(gptModels[0]?.path || '')
+    }
+  }, [models, sovits, gpt])
+
   const refresh = useCallback(async () => {
     try {
       const [ds, config, st, lg, ms] = await Promise.all([
@@ -70,7 +89,7 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
         body: JSON.stringify({ dataset, version, s1_epochs: s1Epochs, s2_epochs: s2Epochs, batch_size: batchSize, save_every_epoch: saveEvery, gpu: prepGpu }),
       })
       setCmds(r.steps || [])
-      setLog('训练已启动（后台）；训练配置需在 GSV WebUI 中生成。')
+      setLog('训练已启动（后台）；如尚未完成 1A 格式化，请先运行上方官方 1A 准备。')
       void refresh()
     } catch (e: any) { setLog(`启动失败：${e.message}`) } finally { setBusy(false) }
   }
@@ -115,11 +134,6 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
       })
       setLog(`音色「${r.voice}」已注册到音色库`); onVoicesChanged?.()
     } catch (e: any) { setLog(`注册失败：${e.message}`) }
-  }
-
-  const chooseModel = (setter: (v: string) => void, filter: string) => (m: Model) => {
-    if (m.name.toLowerCase().includes(filter)) { setter(m.path); return true }
-    return false
   }
 
   return (
@@ -196,31 +210,53 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
         </div>
 
         <div className="card">
-          <div className="card-title">模型列表（GSV 权重目录）</div>
-          <div className="hint">点击填入右侧注册表单。</div>
-          <div className="model-list">
-            {models.map((m) => (
-              <div key={m.path} className="model-row">
-                <button onClick={() => {
-                  if (!chooseModel(setSovits, 's2g')(m)) chooseModel(setGpt, 's1')(m)
-                }}>{m.name}</button>
-                <span className="ds-stat">{(m.size / 1024 / 1024).toFixed(0)} MB</span>
-              </div>
-            ))}
-            {!models.length && <div className="hint">未找到模型；配置好 GSV 根目录后刷新。</div>}
+          <div className="card-title">可用模型（自动扫描）</div>
+          <div className="status-line">
+            SoVITS：{sovitsModels.length} 个 · GPT：{gptModels.length} 个
           </div>
+          <div className="hint">
+            SoVITS 扫描 <code>SoVITS_weights*/*.pth</code>；GPT 扫描 <code>GPT_weights*/*.ckpt</code>。
+            {sovitsModels.length > 0 && <><br />SoVITS 目录：{[...new Set(sovitsModels.map((m) => m.folder))].join('、')}</>}
+            {gptModels.length > 0 && <><br />GPT 目录：{[...new Set(gptModels.map((m) => m.folder))].join('、')}</>}
+          </div>
+          <button onClick={() => void refresh()}>刷新模型列表</button>
         </div>
 
         <div className="card wide">
           <div className="card-title">注册为新音色</div>
           <div className="form-grid">
             <div><label>音色名</label><input className="full" value={voice} onChange={(e) => setVoice(e.target.value)} placeholder="如：旁白-常态" /></div>
-            <div><label>SoVITS 模型</label><input className="full" value={sovits} onChange={(e) => setSovits(e.target.value)} placeholder="点击上方模型填入" /></div>
-            <div><label>GPT 模型</label><input className="full" value={gpt} onChange={(e) => setGpt(e.target.value)} placeholder="点击上方模型填入" /></div>
+            <div>
+              <label>SoVITS 模型（.pth）</label>
+              <select className="full" value={sovits} disabled={!sovitsModels.length}
+                onChange={(e) => setSovits(e.target.value)}>
+                <option value="">{sovitsModels.length ? '请选择 SoVITS 权重' : '未找到 SoVITS 权重'}</option>
+                {sovitsModels.map((m) => (
+                  <option key={m.path} value={m.path}>
+                    {m.name}（{m.folder} · {(m.size / 1024 / 1024).toFixed(0)} MB）
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label>GPT 模型（.ckpt）</label>
+              <select className="full" value={gpt} disabled={!gptModels.length}
+                onChange={(e) => setGpt(e.target.value)}>
+                <option value="">{gptModels.length ? '请选择 GPT 权重' : '未找到 GPT 权重'}</option>
+                {gptModels.map((m) => (
+                  <option key={m.path} value={m.path}>
+                    {m.name}（{m.folder} · {(m.size / 1024 / 1024).toFixed(0)} MB）
+                  </option>
+                ))}
+              </select>
+            </div>
             <div><label>参考音频</label><input className="full" value={refAudio} onChange={(e) => setRefAudio(e.target.value)} placeholder="常态参考 wav 路径" /></div>
             <div><label>参考文本</label><input className="full" value={promptText} onChange={(e) => setPromptText(e.target.value)} /></div>
             <div><label>耳语参考</label><input className="full" value={whisperRef} onChange={(e) => setWhisperRef(e.target.value)} /></div>
             <div><label>耳语参考文本</label><input className="full" value={whisperPrompt} onChange={(e) => setWhisperPrompt(e.target.value)} /></div>
+          </div>
+          <div className="hint">
+            模型按类型自动填入最新一个，可在下拉里切换；SoVITS 与 GPT 分别来自对应权重目录。
           </div>
           <button className="primary" onClick={() => void register()}>注册音色</button>
           <div className="hint">注册后回到时间线页，右上角音色下拉即可选择；耳语模式自动切到耳语参考。</div>

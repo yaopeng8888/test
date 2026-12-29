@@ -1300,16 +1300,32 @@ def train_log(tail: int = 200):
 
 @router.get("/train/models")
 def list_models():
-    """List candidate .pth/.ckpt under the configured GPT-SoVITS weights dirs."""
+    """List trained weights, tagged by kind.
+
+    SoVITS -> root/SoVITS_weights*/*.pth
+    GPT    -> root/GPT_weights*/*.ckpt
+    The two kinds are deliberately kept separate so the registration form can
+    pair them correctly.
+    """
     cfg = load_config()
     root = Path(cfg.get("root") or "")
     found = []
     if root.exists():
-        for pattern in ("SoVITS_weights_v2/*.pth", "GPT_weights_v2/*.ckpt",
-                        "SoVITS_weights_v2Pro/*.pth", "GPT_weights_v2Pro/*.ckpt",
-                        "logs_s1/**/*.ckpt"):
-            for p in root.glob(pattern):
-                found.append({"path": str(p), "name": p.name, "size": p.stat().st_size})
+        for folder in sorted(p for p in root.iterdir() if p.is_dir()):
+            name = folder.name
+            if name.startswith("SoVITS_weights"):
+                kind, pattern = "sovits", "*.pth"
+            elif name.startswith("GPT_weights"):
+                kind, pattern = "gpt", "*.ckpt"
+            else:
+                continue
+            for p in folder.glob(pattern):
+                st = p.stat()
+                found.append({
+                    "path": str(p), "name": p.name, "size": st.st_size,
+                    "kind": kind, "folder": name, "mtime": st.st_mtime,
+                })
+    found.sort(key=lambda x: x.get("mtime", 0), reverse=True)
     return found
 
 
