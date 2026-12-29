@@ -398,6 +398,12 @@ def adopt_final(base: Path, final_dir: Path, replace_all: bool = True) -> list[s
     return cleaned
 
 
+@router.get("/voices")
+def gsv_voices():
+    """Voice catalog for the training/registration page."""
+    return load_voices()
+
+
 @router.get("/datasets")
 def list_datasets():
     out = []

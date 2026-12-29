@@ -66,6 +66,8 @@ export default function App() {
   const [script, setScript] = useState(
     '小乐（whisper）：你还没睡啊。\n旁白：窗外下着小雨。\n小乐：别怕，我在这儿。\n小乐（breath）：晚安。',
   )
+  const [defaultRole, setDefaultRole] = useState('旁白')
+  const [singleRole, setSingleRole] = useState(false)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [log, setLog] = useState('')
@@ -75,6 +77,7 @@ export default function App() {
   const [projectList, setProjectList] = useState<ProjectMeta[]>([])
 
   const timelineRef = useRef<TimelineState | null>(null)
+  const scriptRef = useRef<HTMLTextAreaElement>(null)
   const ctxRef = useRef<AudioContext | null>(null)
   const bufRef = useRef<Map<string, AudioBuffer>>(new Map())
   const srcRef = useRef<AudioBufferSourceNode[]>([])
@@ -88,6 +91,25 @@ export default function App() {
   const voiceEntries = Object.entries(voices)
   const currentVoice = voices[voiceKey]
   const voiceUsable = Boolean(currentVoice?.ref_audio_path)
+  const roleOptions = useMemo(() => {
+    const names = new Set<string>(['旁白', defaultRole || '旁白'])
+    for (const t of tracks) if (t.name) names.add(t.name)
+    if (!singleRole) {
+      for (const raw of script.split(/\r?\n/)) {
+        const line = raw.trim()
+        if (!line) continue
+        for (const sep of ['：', ':']) {
+          const idx = line.indexOf(sep)
+          if (idx > 0 && idx <= 16 && line.slice(idx + 1).trim()) {
+            const head = line.slice(0, idx).replace(/[（(].*?[）)]/g, '').trim()
+            if (head) names.add(head)
+            break
+          }
+        }
+      }
+    }
+    return Array.from(names)
+  }, [defaultRole, tracks, script, singleRole])
 
   const refreshVoices = useCallback(() => {
     getVoices()
@@ -207,7 +229,7 @@ export default function App() {
     setBusy(true)
     setLog('解析台本…')
     try {
-      const { clips: parsed } = await parseScript(script)
+      const { clips: parsed } = await parseScript(script, defaultRole, singleRole)
       const nextTracks = [...tracks]
       const trackOf = (role: string) => {
         let t = nextTracks.find((x) => x.name === role)
@@ -234,6 +256,53 @@ export default function App() {
       setLog(`导入 ${created.length} 句，共 ${nextTracks.length} 轨`)
     } catch (e: any) {
       setLog(`失败：${e?.message || e}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  function insertRole(role: string) {
+    if (!role) return
+    if (singleRole) { setDefaultRole(role); return }
+    const prefix = `${role}：`
+    const el = scriptRef.current
+    if (!el || document.activeElement !== el) {
+      setScript((s) => (s && !s.endsWith('\n') ? s + '\n' : s) + prefix)
+      requestAnimationFrame(() => {
+        if (!el) return
+        el.focus()
+        const pos = el.value.length
+        el.setSelectionRange(pos, pos)
+      })
+      return
+    }
+    const start = el.selectionStart
+    const end = el.selectionEnd
+    setScript((s) => s.slice(0, start) + prefix + s.slice(end))
+    requestAnimationFrame(() => {
+      el.focus()
+      const pos = start + prefix.length
+      el.setSelectionRange(pos, pos)
+    })
+  }
+
+  async function normalizeScript() {
+    setBusy(true)
+    try {
+      const { clips: parsed } = await parseScript(script, defaultRole, singleRole)
+      const lines: string[] = []
+      for (const c of parsed) {
+        const mode = c.mode && c.mode !== 'normal' ? `（${c.mode}）` : ''
+        const sentences = c.text.match(/[^。！？!?…]+[。！？!?…]?/g) || [c.text]
+        for (const sentence of sentences) {
+          const t = sentence.trim()
+          if (t) lines.push(`${c.role}${mode}：${t}`)
+        }
+      }
+      setScript(lines.join('\n'))
+      setLog(`已整理为 ${lines.length} 句标准台本（按句切分）`)
+    } catch (e: any) {
+      setLog(`整理失败：${e?.message || e}`)
     } finally {
       setBusy(false)
     }
@@ -417,10 +486,32 @@ export default function App() {
                   </div>
                 )}
                 <div className="panel-title" style={{ marginTop: 12 }}>台本</div>
-                <textarea value={script} onChange={(e) => setScript(e.target.value)} spellCheck={false} />
-                <div className="hint">
-                  <code>角色：台词</code> · <code>角色（whisper）：台词</code> · <code>[叹气] 台词</code>
+                <div className="row" style={{ margin: '4px 0' }}>
+                  <label>默认角色</label>
+                  <input list="role-options" value={defaultRole} onChange={(e) => setDefaultRole(e.target.value)}
+                    placeholder="没有「角色：」前缀的行用这个角色" />
+                  <datalist id="role-options">
+                    {roleOptions.map((r) => <option key={r} value={r} />)}
+                  </datalist>
                 </div>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, margin: '4px 0', fontSize: 11, color: '#8b95a1', cursor: 'pointer' }}>
+                  <input type="checkbox" checked={singleRole} onChange={(e) => setSingleRole(e.target.checked)} />
+                  单角色演绎（不解析「角色：」前缀）
+                </label>
+                {!singleRole && (
+                  <div className="row" style={{ margin: '4px 0', gap: 4 }}>
+                    {roleOptions.map((r) => (
+                      <button key={r} type="button" className="mini" title={`插入 ${r}：`}
+                        onClick={() => insertRole(r)}>{r}</button>
+                    ))}
+                  </div>
+                )}
+                <textarea ref={scriptRef} value={script} onChange={(e) => setScript(e.target.value)} spellCheck={false} />
+                <div className="hint">
+                  <code>角色：台词</code> · <code>角色（whisper）：台词</code> · <code>[叹气] 台词</code>；
+                  不写角色前缀的行用「默认角色」。
+                </div>
+                <button disabled={busy} onClick={() => void normalizeScript()}>整理为标准格式（按句切分）</button>
                 <button className="primary" disabled={busy} onClick={handleImport}>
                   {busy ? '合成中…' : '导入台本并合成'}
                 </button>
@@ -490,7 +581,7 @@ export default function App() {
                 <>
                   <div className="detail-head">
                     <span className="k">角色</span>
-                    <input className="role-input" value={selected.role} onFocus={beginEdit} onBlur={endEdit}
+                    <input className="role-input" list="role-options" value={selected.role} onFocus={beginEdit} onBlur={endEdit}
                       onChange={(e) => patch(selected.id, { role: e.target.value }, false)} />
                     <span className="k">模式</span>
                     <select value={selected.mode} onChange={(e) => patch(selected.id, { mode: e.target.value as Mode })}>

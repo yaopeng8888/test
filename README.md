@@ -84,6 +84,7 @@ cd C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits
 - 封装 `GPT_SoVITS/s1_train.py`（--config_file）与 `s2_train.py`（--config）
 - 后台进程运行，日志在 `backend/data/train.log`，页面轮询显示
 - 注册音色：
+  - 可从「编辑已有音色」下拉载入现有配置，修改后同名保存会覆盖
   - SoVITS 权重只列 `SoVITS_weights*/*.pth`，GPT 权重只列 `GPT_weights*/*.ckpt`，自动选中最新一个
   - 参考音频可用「选择文件」上传，或从当前数据集的已标注切分片段中选择；选中片段会自动填入对应文本
   - 参考音频可在注册前直接试听
@@ -109,7 +110,13 @@ cd C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits
 - 整集：按 trim + speed 混成 48 kHz 立体声 WAV（等功率声像 + 距离衰减）
 - 单句：直接下载 WAV
 
-台本格式：`角色：台词`、`角色（whisper）：台词`、`[叹气] 台词` 等。
+**台本**
+- 台本格式：`角色：台词`、`角色（whisper）：台词`、`[叹气] 台词` 等
+- **默认角色**：没有写「角色：」前缀的行自动使用这个角色
+- **单角色演绎**：勾选后整段不解析「角色：」前缀，所有行都归到默认角色（旁白/独白场景避免正文里的冒号被误判）
+- **角色快捷按钮**：列出当前轨道和台本里的角色，点击在光标处插入「角色：」
+- 时间线片段的角色输入框也带角色候选项
+- **整理为标准格式（按句切分）**：解析当前台本，按句号/问号/感叹号等切成多行，统一成 `角色：台词` 格式
 
 ## 目录
 
@@ -127,7 +134,7 @@ voice-studio/
 
 ## 限制
 
-- **训练配置需官方 WebUI 生成**：本工具不是完整复刻 GSV WebUI，是调用层
+- **训练接入**：1A 格式化（文本/BERT、HuBERT、语义 token）与 s1/s2 训练已接官方脚本；1A 的运行时依赖用 `runtime_shims` 代替 gradio/tensorboard，属于最小依赖方案
 - **GPT-SoVITS 路径**：设置页已指向本机 `projects/gpt-sovits`；换机器后需重新填写根目录与 Python 解释器
 - **变速变调**：speed 用线性重采样（磁带式），非变速不变调
 - **撤销是快照式**：不删音频文件，`data/audio` 会累积

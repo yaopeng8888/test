@@ -217,6 +217,8 @@ class TTSReq(BaseModel):
 
 class ParseReq(BaseModel):
     script: str
+    default_role: str = "旁白"
+    single_role: bool = False
 
 
 class ExportClip(BaseModel):
@@ -321,38 +323,40 @@ def parse_script(req: ParseReq):
     Returns clips with role/text/mode and zero durations (frontend fills them).
     """
     clips = []
+    default_role = (req.default_role or "旁白").strip() or "旁白"
     for raw in req.script.splitlines():
         line = raw.strip()
         if not line:
             continue
-        role = "旁白"
+        role = default_role
         mode = "normal"
         text = line
-        # role prefix
-        for sep in ("：", ":"):
-            if sep in line:
-                head, tail = line.split(sep, 1)
-                if len(head) <= 16 and tail.strip():
-                    role = head.strip()
-                    text = tail.strip()
-                break
-        # mode in role parens: (keyword to find, mode value)
-        for kw, m in (
-            ("whisper", "whisper"),
-            ("耳语", "whisper"),
-            ("悄悄话", "whisper"),
-            ("breath", "breath"),
-            ("气声", "breath"),
-            ("呢喃", "breath"),
-            ("sigh", "sigh"),
-            ("叹气", "sigh"),
-            ("laugh", "laugh"),
-            ("笑", "laugh"),
-        ):
-            if kw in role.lower():
-                mode = m
-                role = role.replace(kw, "").strip("（）() ")
-                break
+        if not req.single_role:
+            # role prefix
+            for sep in ("：", ":"):
+                if sep in line:
+                    head, tail = line.split(sep, 1)
+                    if len(head) <= 16 and tail.strip():
+                        role = head.strip()
+                        text = tail.strip()
+                    break
+            # mode in role parens: (keyword to find, mode value)
+            for kw, m in (
+                ("whisper", "whisper"),
+                ("耳语", "whisper"),
+                ("悄悄话", "whisper"),
+                ("breath", "breath"),
+                ("气声", "breath"),
+                ("呢喃", "breath"),
+                ("sigh", "sigh"),
+                ("叹气", "sigh"),
+                ("laugh", "laugh"),
+                ("笑", "laugh"),
+            ):
+                if kw in role.lower():
+                    mode = m
+                    role = role.replace(kw, "").strip("（）() ")
+                    break
         # leading bracket tags
         if text.startswith("[") or text.startswith("（") or text.startswith("("):
             end = max(text.find("]"), text.find("）"), text.find(")"))
@@ -369,7 +373,7 @@ def parse_script(req: ParseReq):
                 text = text[end + 1:].strip()
         if not text:
             continue
-        clips.append({"role": role or "旁白", "text": text, "mode": mode})
+        clips.append({"role": role or default_role, "text": text, "mode": mode})
     return {"clips": clips}
 
 

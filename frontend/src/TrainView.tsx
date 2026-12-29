@@ -47,6 +47,8 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
   const [promptText, setPromptText] = useState('')
   const [noPromptText, setNoPromptText] = useState(false)
   const [refItems, setRefItems] = useState<RefItem[]>([])
+  const [voiceCatalog, setVoiceCatalog] = useState<Record<string, any>>({})
+  const [editingVoice, setEditingVoice] = useState('')
   const [whisperRef, setWhisperRef] = useState('')
   const [whisperPrompt, setWhisperPrompt] = useState('')
   const refFileRef = useRef<HTMLInputElement>(null)
@@ -74,12 +76,12 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
 
   const refresh = useCallback(async () => {
     try {
-      const [ds, config, st, lg, ms] = await Promise.all([
+      const [ds, config, st, lg, ms, vs] = await Promise.all([
         req('/datasets'), req('/config'), req('/train/status'),
-        req('/train/log?tail=150'), req('/train/models'),
+        req('/train/log?tail=150'), req('/train/models'), req('/voices'),
       ])
       setDatasets(ds.filter((d: any) => d.labeled))
-      setCfg(config); setStatus(st); setLines(lg.lines || []); setModels(ms)
+      setCfg(config); setStatus(st); setLines(lg.lines || []); setModels(ms); setVoiceCatalog(vs)
       if (!dataset && ds.length) setDataset(ds.find((d: any) => d.labeled)?.name || '')
     } catch (e: any) { setLog(e.message) }
   }, [dataset])
@@ -152,6 +154,21 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
     setLog(`已选择参考片段：${item.text}`)
   }
 
+  function loadExistingVoice(key: string) {
+    setEditingVoice(key)
+    const v = voiceCatalog[key]
+    if (!key || !v) return
+    setVoice(key)
+    setSovits(v.sovits_path || '')
+    setGpt(v.gpt_path || '')
+    setRefAudio(v.ref_audio_path || '')
+    setPromptText(v.prompt_text || '')
+    setNoPromptText(!(v.prompt_text || '').trim())
+    setWhisperRef(v.whisper_ref_audio_path || '')
+    setWhisperPrompt(v.whisper_prompt_text || '')
+    setLog(`已载入音色「${v.name || key}」，修改后点注册会覆盖保存`)
+  }
+
   async function register() {
     if (!voice || !sovits || !gpt) { setLog('请填音色名并选择 SoVITS / GPT 模型'); return }
     if (!refAudio.trim()) { setLog('请先选择参考音频（3–10 秒）'); return }
@@ -163,7 +180,7 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
           whisper_ref: whisperRef, whisper_prompt: whisperPrompt,
         }),
       })
-      setLog(`音色「${r.voice}」已注册到音色库`); onVoicesChanged?.()
+      setLog(`音色「${r.voice}」已注册到音色库`); onVoicesChanged?.(); void refresh()
     } catch (e: any) { setLog(`注册失败：${e.message}`) }
   }
 
@@ -258,7 +275,15 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
         </div>
 
         <div className="card wide">
-          <div className="card-title">注册为新音色</div>
+          <div className="card-title">注册 / 编辑音色</div>
+          <label>编辑已有音色（可选）</label>
+          <select className="full" value={editingVoice} onChange={(e) => loadExistingVoice(e.target.value)}>
+            <option value="">新建音色…</option>
+            {Object.entries(voiceCatalog).map(([key, v]: [string, any]) => (
+              <option key={key} value={key}>{v.name || key}</option>
+            ))}
+          </select>
+          <div className="hint">选择一个已有音色会载入它的模型、参考音频和文本；修改后以同名保存会覆盖。</div>
           <div className="form-grid">
             <div><label>音色名</label><input className="full" value={voice} onChange={(e) => setVoice(e.target.value)} placeholder="如：旁白-常态" /></div>
             <div>

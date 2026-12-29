@@ -43,11 +43,13 @@ export async function synthesize(text: string, voice: string, mode: string, seed
 
 export async function parseScript(
   script: string,
+  defaultRole = '旁白',
+  singleRole = false,
 ): Promise<{ clips: { role: string; text: string; mode: string }[] }> {
   const r = await fetch('/api/parse', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ script }),
+    body: JSON.stringify({ script, default_role: defaultRole, single_role: singleRole }),
   })
   if (!r.ok) throw new Error(await r.text())
   return r.json()
