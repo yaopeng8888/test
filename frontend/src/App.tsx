@@ -93,7 +93,14 @@ export default function App() {
   const voiceUsable = Boolean(currentVoice?.ref_audio_path)
   const roleOptions = useMemo(() => {
     const names = new Set<string>(['旁白', defaultRole || '旁白'])
-    for (const t of tracks) if (t.name) names.add(t.name)
+    // Only real roles are candidates. Empty/generic tracks like "轨道 1"
+    // created by "添加轨道" must not leak into the script as a role.
+    for (const c of clips) if (c.role) names.add(c.role)
+    for (const t of tracks) {
+      if (!t.name) continue
+      if (/^轨道\s*\d*$/i.test(t.name) || /^track\s*\d*$/i.test(t.name)) continue
+      names.add(t.name)
+    }
     if (!singleRole) {
       for (const raw of script.split(/\r?\n/)) {
         const line = raw.trim()
@@ -109,7 +116,7 @@ export default function App() {
       }
     }
     return Array.from(names)
-  }, [defaultRole, tracks, script, singleRole])
+  }, [defaultRole, tracks, clips, script, singleRole])
 
   const refreshVoices = useCallback(() => {
     getVoices()
@@ -141,6 +148,14 @@ export default function App() {
     }
     hydrated.current = true
   }, [reset, refreshVoices])
+
+  // Re-read the voice catalog when coming back to the timeline, so a voice
+  // edited/registered in the training view (or another window) is not stale.
+  useEffect(() => {
+    if (view !== 'timeline') return
+    refreshVoices()
+    getHealth().then((h) => setEngine(h.engine)).catch(() => {})
+  }, [view, refreshVoices])
 
   useEffect(() => {
     if (!hydrated.current) return
@@ -461,6 +476,10 @@ export default function App() {
                   </option>
                 ))}
               </select>
+              <button title="重新读取音色库"
+                onClick={() => { refreshVoices(); getHealth().then((h) => setEngine(h.engine)).catch(() => {}) }}>
+                刷新音色
+              </button>
               <div className="spacer" />
               <button onClick={newProject}>新建</button>
               <button onClick={() => { void refreshProjects(); setShowOpen(true) }}>打开</button>
