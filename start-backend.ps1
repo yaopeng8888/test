@@ -13,11 +13,15 @@ if (-not (Test-Path (Join-Path $venv "Scripts\python.exe"))) {
 }
 $py = Join-Path $venv "Scripts\python.exe"
 
+$req = Join-Path $backend "requirements.txt"
+$reqHash = (Get-FileHash $req -Algorithm SHA256).Hash
 $marker = Join-Path $venv ".deps-installed"
-if (-not (Test-Path $marker)) {
+$installedHash = if (Test-Path $marker) { (Get-Content $marker -Raw -ErrorAction SilentlyContinue).Trim() } else { "" }
+if (-not (Test-Path $marker) -or $installedHash -ne $reqHash) {
   Write-Host "Installing backend dependencies..."
-  & $py -m pip install --no-cache-dir -r requirements.txt
-  New-Item -ItemType File -Path $marker -Force | Out-Null
+  & $py -m pip install --no-cache-dir -r $req
+  if ($LASTEXITCODE -ne 0) { throw "backend dependency installation failed" }
+  Set-Content -Path $marker -Value $reqHash -Encoding ascii
 }
 
 $env:VOICE_STUDIO_ENGINE = $Engine
