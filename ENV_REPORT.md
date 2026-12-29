@@ -102,6 +102,13 @@ runner 另外增加了 `loading model` / `model loaded` / `processing: <file>` �
 - 降噪 5 段耗时 66s，输出 16 kHz 单声道
 - UVR5 单模型 HP2 处理 18 MB mp3 成功；一键三步处理 9.6s 样本耗时 92s
 
+**api_v2 启动日志与 GPU（2026-12-29 补）**：
+- `api_v2.py` 增加 `GET /`（JSON 状态页）和 `GET /favicon.ico`（204），避免浏览器访问 9880 时刷 404
+- `TTS_infer_pack/TTS.py` 只改了权重加载日志：`enc_q`（训练用后验编码器）缺失不再打印庞大的 `_IncompatibleKeys`，非 `enc_q` 的缺失/多余键仍会明确告警；推理行为不变
+- `GPT_SoVITS/configs/tts_infer.yaml` 的 `custom` 段从 `device: cpu / is_half: false` 改为 `device: cuda / is_half: true`（该 yaml 被 `.gitignore` 忽略，是本机配置）
+- 实测新配置：`device: cuda`、`is_half: True`；`/`=200、`/favicon.ico`=204、`/docs`=200；VITS 权重加载日志只显示 `ok`
+- GPU 下首次 TTS 有一次约 75s 的初始化/编译开销，之后同一进程约 0.5s/句；CPU 配置下短句约 2s/句。若重视首次响应可改回 CPU
+
 **onnxruntime-gpu（2026-12-25 补）**：
 - 原 `onnxruntime 1.32.0`（CPU）已卸载，换成 `onnxruntime-gpu 1.26.0` + `flatbuffers 26.12.11`
 - 选择 1.26.0 的原因：这是最后一个支持 **CUDA 12** 的版本；1.27.0 起改为 CUDA 13，

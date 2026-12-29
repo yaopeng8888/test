@@ -645,13 +645,29 @@ class TTS:
         self.is_v2pro = model_version in {"v2Pro", "v2ProPlus"}
 
         if if_lora_v3 == False:
-            print(
-                f"Loading VITS weights from {weights_path}. {vits_model.load_state_dict(dict_s2['weight'], strict=False)}"
-            )
+            load_result = vits_model.load_state_dict(dict_s2["weight"], strict=False)
+            missing = [k for k in load_result.missing_keys if not k.startswith("enc_q.")]
+            unexpected = list(load_result.unexpected_keys)
+            if missing or unexpected:
+                print(
+                    f"Loading VITS weights from {weights_path}. "
+                    f"missing={missing}, unexpected={unexpected}"
+                )
+            else:
+                # enc_q is the training-only posterior encoder. It is expected
+                # to be absent when loading a checkpoint for inference.
+                print(f"Loading VITS weights from {weights_path}. ok")
         else:
-            print(
-                f"Loading VITS pretrained weights from {weights_path}. {vits_model.load_state_dict(load_sovits_new(path_sovits)['weight'], strict=False)}"
-            )
+            load_result = vits_model.load_state_dict(load_sovits_new(path_sovits)["weight"], strict=False)
+            missing = [k for k in load_result.missing_keys if not k.startswith("enc_q.")]
+            unexpected = list(load_result.unexpected_keys)
+            if missing or unexpected:
+                print(
+                    f"Loading VITS pretrained weights from {weights_path}. "
+                    f"missing={missing}, unexpected={unexpected}"
+                )
+            else:
+                print(f"Loading VITS pretrained weights from {weights_path}. ok")
             lora_rank = dict_s2["lora_rank"]
             lora_config = LoraConfig(
                 target_modules=["to_k", "to_q", "to_v", "to_out.0"],
@@ -660,9 +676,16 @@ class TTS:
                 init_lora_weights=True,
             )
             vits_model.cfm = get_peft_model(vits_model.cfm, lora_config)
-            print(
-                f"Loading LoRA weights from {weights_path}. {vits_model.load_state_dict(dict_s2['weight'], strict=False)}"
-            )
+            load_result = vits_model.load_state_dict(dict_s2["weight"], strict=False)
+            missing = [k for k in load_result.missing_keys if not k.startswith("enc_q.")]
+            unexpected = list(load_result.unexpected_keys)
+            if missing or unexpected:
+                print(
+                    f"Loading LoRA weights from {weights_path}. "
+                    f"missing={missing}, unexpected={unexpected}"
+                )
+            else:
+                print(f"Loading LoRA weights from {weights_path}. ok")
 
             vits_model.cfm = vits_model.cfm.merge_and_unload()
 

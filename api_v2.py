@@ -593,6 +593,23 @@ async def tts_handle(req: dict, raw_streaming_mode=None):
                 _tts_pipeline_lock.release()
 
 
+@APP.get("/")
+async def root():
+    """Convenience landing response so opening 9880 in a browser is not a 404."""
+    return JSONResponse({
+        "service": "GPT-SoVITS api_v2",
+        "status": "ok",
+        "docs": "/docs",
+        "tts": "/tts",
+    })
+
+
+@APP.get("/favicon.ico")
+async def favicon():
+    # Browsers request this automatically; 204 avoids a noisy 404 in the console.
+    return Response(status_code=204)
+
+
 @APP.get("/control")
 async def control(command: str = None):
     if command is None:
