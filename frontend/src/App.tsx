@@ -25,6 +25,7 @@ import WorkspaceRail from './WorkspaceRail'
 import PrepView from './PrepView'
 import TrainView from './TrainView'
 import SettingsView from './SettingsView'
+import LabelTimeline from './LabelTimeline'
 import { Timeline, type TimelineState } from '@xzdarcy/react-timeline-editor'
 import '@xzdarcy/react-timeline-editor/dist/react-timeline-editor.css'
 import WavesurferPlayer from '@wavesurfer/react'
@@ -50,7 +51,7 @@ const nextId = (p: string) => `${p}${Date.now().toString(36)}_${seq++}`
 type TAction = { id: string; start: number; end: number; effectId: string; movable?: boolean; flexible?: boolean }
 type TRow = { id: string; actions: TAction[] }
 
-type View = 'timeline' | 'prep' | 'train' | 'settings'
+type View = 'timeline' | 'labels' | 'prep' | 'train' | 'settings'
 const AUTOSAVE_KEY = 'voice-studio.autosave.v1'
 
 export default function App() {
@@ -520,6 +521,7 @@ export default function App() {
         )}
 
         {view === 'prep' && <PrepView />}
+        {view === 'labels' && <LabelTimeline />}
         {view === 'train' && <TrainView onVoicesChanged={refreshVoices} />}
         {view === 'settings' && <SettingsView onChanged={() => { getHealth().then((h) => setEngine(h.engine)).catch(() => {}) }} />}
       </div>

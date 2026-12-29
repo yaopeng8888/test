@@ -15,6 +15,7 @@ import wave
 import math
 import io
 import urllib.request
+import urllib.parse
 from pathlib import Path
 
 import numpy as np
@@ -32,6 +33,7 @@ PROJECTS_DIR = DATA / "projects"
 PROJECTS_DIR.mkdir(parents=True, exist_ok=True)
 
 GPT_SOVITS_URL = os.environ.get("GPT_SOVITS_URL", "http://127.0.0.1:9880").rstrip("/")
+_loaded_weights: tuple[str, str] | None = None
 ENGINE_ENV = os.environ.get("VOICE_STUDIO_ENGINE", "auto").lower()
 
 app = FastAPI(title="Voice Studio API", version="0.1.0")
@@ -160,6 +162,16 @@ def mock_synthesize(text: str, mode: str, sr: int = 32000, seed: int | None = No
 
 
 def gpt_sovits_synthesize(text: str, voice: dict, mode: str, seed: int | None = None) -> bytes:
+    global _loaded_weights
+    gpt_path = voice.get("gpt_path", "")
+    sovits_path = voice.get("sovits_path", "")
+    if gpt_path and sovits_path and (gpt_path, sovits_path) != _loaded_weights:
+        for endpoint, path in (("set_gpt_weights", gpt_path), ("set_sovits_weights", sovits_path)):
+            query = urllib.parse.urlencode({"weights_path": path})
+            with urllib.request.urlopen(f"{GPT_SOVITS_URL}/{endpoint}?{query}", timeout=120) as response:
+                if response.status != 200:
+                    raise RuntimeError(f"GPT-SoVITS 权重切换失败：{endpoint} {response.status}")
+        _loaded_weights = (gpt_path, sovits_path)
     payload = {
         "text": text,
         "text_lang": voice.get("text_lang", "zh"),

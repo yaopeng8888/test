@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react'
 
 type Props = {
-  view: 'timeline' | 'prep' | 'train' | 'settings'
-  onChange: (v: 'timeline' | 'prep' | 'train' | 'settings') => void
+  view: 'timeline' | 'labels' | 'prep' | 'train' | 'settings'
+  onChange: (v: 'timeline' | 'labels' | 'prep' | 'train' | 'settings') => void
   engine: string
 }
 
 const ITEMS = [
   { id: 'timeline' as const, icon: '🎬', label: '时间线' },
+  { id: 'labels' as const, icon: '📝', label: '文本标注' },
   { id: 'prep' as const, icon: '🧰', label: '工程准备' },
   { id: 'train' as const, icon: '🧠', label: '模型训练' },
   { id: 'settings' as const, icon: '⚙', label: '设置' },

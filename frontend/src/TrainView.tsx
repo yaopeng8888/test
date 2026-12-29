@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 
 type Model = { path: string; name: string; size: number }
 type Status = { running: boolean; pid: number | null; cmd: string; returncode: number | null; log_size: number }
+type PrepJob = { job_id: string }
 
 const API = '/api/gsv'
 
@@ -23,6 +24,14 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
   const [log, setLog] = useState('')
   const [busy, setBusy] = useState(false)
   const [cmds, setCmds] = useState<string[]>([])
+  const [prepStage, setPrepStage] = useState('all')
+  const [prepGpu, setPrepGpu] = useState('0')
+  const [prepJob, setPrepJob] = useState<PrepJob | null>(null)
+  const [prepLines, setPrepLines] = useState<string[]>([])
+  const [s1Epochs, setS1Epochs] = useState(20)
+  const [s2Epochs, setS2Epochs] = useState(8)
+  const [batchSize, setBatchSize] = useState(1)
+  const [saveEvery, setSaveEvery] = useState(4)
 
   // register form
   const [voice, setVoice] = useState('')
@@ -58,13 +67,41 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
     try {
       const r = await req('/train/start', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dataset, version }),
+        body: JSON.stringify({ dataset, version, s1_epochs: s1Epochs, s2_epochs: s2Epochs, batch_size: batchSize, save_every_epoch: saveEvery, gpu: prepGpu }),
       })
       setCmds(r.steps || [])
       setLog('训练已启动（后台）；训练配置需在 GSV WebUI 中生成。')
       void refresh()
     } catch (e: any) { setLog(`启动失败：${e.message}`) } finally { setBusy(false) }
   }
+
+  async function prepare() {
+    if (!dataset) { setLog('请先选择数据集'); return }
+    setPrepLines([])
+    try {
+      const r = await req('/train/prepare', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dataset, version, stage: prepStage, gpu: prepGpu }),
+      })
+      setPrepJob(r)
+      setLog(`已启动官方准备步骤：${prepStage}`)
+    } catch (e: any) { setLog(`准备失败：${e.message}`) }
+  }
+
+  useEffect(() => {
+    if (!prepJob) return
+    const t = setInterval(async () => {
+      try {
+        const r = await req(`/jobs/${prepJob.job_id}`)
+        setPrepLines(r.lines || [])
+        if (r.status === 'done' || r.status === 'error') {
+          setLog(r.status === 'done' ? '官方数据格式化已完成，可以开始 1B 训练' : `格式化失败：${r.error || '请查看日志'}`)
+          setPrepJob(null); void refresh()
+        }
+      } catch (e: any) { setLog(`读取准备日志失败：${e.message}`); setPrepJob(null) }
+    }, 1200)
+    return () => clearInterval(t)
+  }, [prepJob, refresh])
 
   async function register() {
     if (!voice || !sovits || !gpt) { setLog('请填音色名并选择 SoVITS / GPT 模型'); return }
@@ -98,6 +135,21 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
       </div>
 
       <div className="train-grid">
+        <div className="card wide">
+          <div className="card-title">1A 训练集格式化（官方链路）</div>
+          <div className="form-grid">
+            <div><label>准备步骤</label><select className="full" value={prepStage} onChange={(e) => setPrepStage(e.target.value)}>
+              <option value="all">1Aabc 一键三步</option><option value="text">1Aa 文本与 BERT</option>
+              <option value="ssl">1Ab HuBERT / SSL</option><option value="semantic">1Ac 语义 Token</option>
+            </select></div>
+            <div><label>GPU 编号（多卡用 - 分隔）</label><input className="full" value={prepGpu} onChange={(e) => setPrepGpu(e.target.value)} /></div>
+          </div>
+          <button className="primary" disabled={!!prepJob || !dataset} onClick={() => void prepare()}>
+            {prepJob ? '格式化进行中…' : '运行官方 1A 准备'}
+          </button>
+          <div className="hint">输入使用当前数据集的 label.list 和 sliced。完成一键三步后会生成官方训练所需的 2-name2text.txt、4-cnhubert、6-name2semantic.tsv、s1.yaml、s2.json。</div>
+          {prepLines.length > 0 && <pre className="log-box">{prepLines.join('\n')}</pre>}
+        </div>
         <div className="card">
           <div className="card-title">启动训练</div>
           <label>数据集（已标注）</label>
@@ -110,13 +162,16 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
             <option value="v2Pro">v2Pro</option>
             <option value="v3">v3 / v4（LoRA）</option>
           </select>
+          <div className="form-grid compact">
+            <div><label>GPT 训练轮数（1Bb）</label><input className="full" type="number" min="1" value={s1Epochs} onChange={(e) => setS1Epochs(Number(e.target.value))} /></div>
+            <div><label>SoVITS 训练轮数（1Ba）</label><input className="full" type="number" min="1" value={s2Epochs} onChange={(e) => setS2Epochs(Number(e.target.value))} /></div>
+            <div><label>每卡 batch_size</label><input className="full" type="number" min="1" value={batchSize} onChange={(e) => setBatchSize(Number(e.target.value))} /></div>
+            <div><label>保存间隔（epoch）</label><input className="full" type="number" min="1" value={saveEvery} onChange={(e) => setSaveEvery(Number(e.target.value))} /></div>
+          </div>
           <button className="primary" disabled={busy || status?.running} onClick={() => void start()}>
             {status?.running ? '训练进行中…' : '启动训练'}
           </button>
-          <div className="hint">
-            先用 GPT-SoVITS 官方 WebUI 生成数据集配置文件（1A 文本 → 1B 语义 → 修改 config），
-            再回到这里启动训练。本页不重写官方的数据格式化流程。
-          </div>
+          <div className="hint">先运行上方官方 1A 格式化，完成后本页按这里的 1Ba/1Bb 参数启动 SoVITS 与 GPT 两阶段训练。配置会写回数据集目录，便于复盘。</div>
           {cmds.length > 0 && (
             <div className="cmd-box">
               <div className="card-title">执行的命令</div>

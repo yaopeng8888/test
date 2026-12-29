@@ -82,12 +82,15 @@ export default function PrepView() {
   const [cfg, setCfg] = useState<any>(null)
   const [tab, setTab] = useState<Tab>('data')
   const [preset, setPreset] = useState<'speech' | 'nonlang'>('speech')
+  const [sliceSource, setSliceSource] = useState<'raw' | 'clean'>('raw')
   const [params, setParams] = useState<SliceParams>(SLICE_PRESETS.speech)
   const [asrSource, setAsrSource] = useState<'sliced' | 'denoised'>('sliced')
   const [asrLang, setAsrLang] = useState('zh')
   const [uvrModels, setUvrModels] = useState<UvrModel[]>([])
   const [uvrModel, setUvrModel] = useState('')
   const [uvrSource, setUvrSource] = useState<'raw' | 'clean'>('raw')
+  const [uvrFiles, setUvrFiles] = useState<string[]>([])
+  const [uvrSelectedFiles, setUvrSelectedFiles] = useState<string[]>([])
   const [importPath, setImportPath] = useState('')
   const [dragOver, setDragOver] = useState(false)
   const [paths, setPaths] = useState<Paths | null>(null)
@@ -117,6 +120,13 @@ export default function PrepView() {
       .then((p) => setPaths(p))
       .catch(() => setPaths(null))
   }, [selected])
+
+  useEffect(() => {
+    if (!selected) { setUvrFiles([]); setUvrSelectedFiles([]); return }
+    req(`/datasets/${encodeURIComponent(selected)}/uvr5/files?source=${uvrSource}`)
+      .then((r) => { setUvrFiles(r.files || []); setUvrSelectedFiles([]) })
+      .catch((e: any) => setLog(e.message))
+  }, [selected, uvrSource])
 
   useEffect(() => {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight
@@ -216,16 +226,20 @@ export default function PrepView() {
     if (!selected) { setLog('请先选择数据集'); return }
     if (single && !uvrModel) { setLog('请选择 UVR5 模型'); return }
     const what = single ? `模型 ${uvrModel}（输入 ${uvrSource}/）` : '一键推荐三步（人声 → 去混响 → 去回声）'
-    if (!window.confirm(`${what}\n会重新生成 clean 人声，并清空切分/降噪/ASR/标注。\n\n继续？`)) return
+    const impact = single
+      ? `只处理已勾选的 ${uvrSelectedFiles.length} 个文件，其他文件及其切分/ASR/标注不会清空。`
+      : '会重新生成全部 clean 人声，并清空下游切分/降噪/ASR/标注。'
+    if (!window.confirm(`${what}\n${impact}\n\n继续？`)) return
+    if (single && !uvrSelectedFiles.length) { setLog('请至少勾选一个素材文件'); return }
     await runJob(`/datasets/${encodeURIComponent(selected)}/uvr5`,
-      single ? { model: uvrModel, source: uvrSource } : {}, `UVR5：${what}`)
+      single ? { model: uvrModel, source: uvrSource, files: uvrSelectedFiles } : {}, `UVR5：${what}`)
   }
 
   async function runSlice() {
     if (!selected) { setLog('请先选择数据集'); return }
     if (!window.confirm('切分会清空现有的切分/降噪/ASR/标注。继续？')) return
-    await runJob(`/datasets/${encodeURIComponent(selected)}/slice`, { preset, ...params },
-      `切分（${preset === 'nonlang' ? '非语言' : '语音'}预设）`)
+    await runJob(`/datasets/${encodeURIComponent(selected)}/slice`, { preset, source: sliceSource, ...params },
+      `切分（${sliceSource}/${preset === 'nonlang' ? '非语言' : '语音'}预设）`)
   }
 
   async function runDenoise() {
@@ -238,6 +252,18 @@ export default function PrepView() {
     if (!selected) { setLog('请先选择数据集'); return }
     await runJob(`/datasets/${encodeURIComponent(selected)}/asr`, { source: asrSource, lang: asrLang },
       `ASR（输入 ${asrSource}/，语言 ${asrLang}）`)
+  }
+
+  async function deleteSelected() {
+    if (!selected) return
+    if (!window.confirm(`将删除数据集“${selected}”及其全部音频和标注，无法撤销。继续？`)) return
+    setBusy(true); setLog(`删除 ${selected}…`)
+    try {
+      await req(`/datasets/${encodeURIComponent(selected)}`, { method: 'DELETE' })
+      setDatasets((prev) => prev.filter((d) => d.name !== selected))
+      setSelected(''); setName(''); setPaths(null); setLog('数据集已删除')
+    } catch (e: any) { setLog(`删除失败：${e.message}`) }
+    finally { setBusy(false) }
   }
 
   const cur = datasets.find((d) => d.name === selected)
@@ -308,6 +334,7 @@ export default function PrepView() {
                 <div className="ds-stat">
                   原始 {d.raw} · 清洗 {d.clean} · 切分 {d.sliced} · 降噪 {d.denoised} · 非语言 {d.nonlang} · {d.labeled ? '已标注' : '未标注'}
                 </div>
+                {selected === d.name && <button onClick={(e) => { e.stopPropagation(); void deleteSelected() }} disabled={busy}>删除数据集</button>}
               </div>
             ))}
             {!datasets.length && <div className="hint">还没有数据集，先上传素材</div>}
@@ -335,6 +362,16 @@ export default function PrepView() {
               <option value="raw">raw/ 原始素材</option>
               <option value="clean">clean/ 当前人声</option>
             </select>
+          </div>
+          <div className="hint">单模型素材选择（不勾选不会处理，也不会清空其他文件的切分、ASR 或标注）</div>
+          <div className="row" style={{ flexWrap: 'wrap', maxHeight: 180, overflowY: 'auto' }}>
+            <button disabled={!uvrFiles.length} onClick={() => setUvrSelectedFiles(uvrFiles)}>全选</button>
+            <button disabled={!uvrSelectedFiles.length} onClick={() => setUvrSelectedFiles([])}>清空选择</button>
+            {uvrFiles.map((file) => <label key={file} style={{ minWidth: '45%' }}>
+              <input type="checkbox" checked={uvrSelectedFiles.includes(file)}
+                onChange={(e) => setUvrSelectedFiles((prev) => e.target.checked ? [...prev, file] : prev.filter((x) => x !== file))} /> {file}
+            </label>)}
+            {!uvrFiles.length && <span className="hint">当前输入目录没有音频</span>}
           </div>
           <div className="row">
             <button className="primary" style={{ width: 'auto', marginTop: 0 }} disabled={busy || !selected}
@@ -365,12 +402,19 @@ export default function PrepView() {
         <div className="card">
           <div className="card-title">切分 · 官方 slicer2（soundfile 解码）</div>
           <PathLine
-            input={cur && cur.clean > 0
+            input={sliceSource === 'clean'
               ? (paths?.dataset.clean?.rel || '.../datasets/<数据集>/clean/')
               : (paths?.dataset.raw?.rel || '.../datasets/<数据集>/raw/')}
             output={paths?.dataset.sliced?.rel || 'projects/voice-studio/backend/data/datasets/<数据集>/sliced/'}
-            inputTitle={cur && cur.clean > 0 ? paths?.dataset.clean?.abs : paths?.dataset.raw?.abs}
+            inputTitle={sliceSource === 'clean' ? paths?.dataset.clean?.abs : paths?.dataset.raw?.abs}
             outputTitle={paths?.dataset.sliced?.abs} />
+          <div className="param-row">
+            <label className="param-label">输入目录</label>
+            <select value={sliceSource} onChange={(e) => setSliceSource(e.target.value as 'raw' | 'clean')}>
+              <option value="raw">raw/ 原始素材（推荐用于原版克隆）</option>
+              <option value="clean">clean/ UVR5 输出</option>
+            </select>
+          </div>
           <div className="param-row">
             <label className="param-label">切分预设</label>
             <select value={preset} onChange={(e) => choosePreset(e.target.value as 'speech' | 'nonlang')}>
@@ -390,7 +434,7 @@ export default function PrepView() {
           <div className="row">
             <button className="primary" style={{ width: 'auto', marginTop: 0 }} disabled={busy || !selected}
               onClick={() => void runSlice()}>开始切分</button>
-            <span className="hint" style={{ margin: 0 }}>输入：{cur && cur.clean > 0 ? 'clean/（UVR5 结果）' : 'raw/（未做 UVR5）'}</span>
+            <span className="hint" style={{ margin: 0 }}>输入：{sliceSource}/</span>
           </div>
           <div className="hint">
             <b>非语言预设</b>：更低的静音阈值（-50dB）、更短的最短片段（600ms）、更短的停顿判定（150ms）

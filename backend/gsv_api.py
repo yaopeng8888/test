@@ -18,9 +18,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
+import yaml
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, UploadFile, File
@@ -52,6 +54,9 @@ SCRIPTS = {
     "s2_v3": "GPT_SoVITS/s2_train_v3_lora.py",
     "uvr5": "uvr5_pipeline.py",
     "denoise": "tools/cmd-denoise.py",
+    "prep_text": "GPT_SoVITS/prepare_datasets/1-get-text.py",
+    "prep_ssl": "GPT_SoVITS/prepare_datasets/2-get-hubert-wav32k.py",
+    "prep_semantic": "GPT_SoVITS/prepare_datasets/3-get-semantic.py",
 }
 
 train_state = {"running": False, "pid": None, "start": None, "cmd": "", "returncode": None}
@@ -246,9 +251,22 @@ def sub_env(cfg: dict) -> dict:
     home = root / ".modelscope"
     cache.mkdir(parents=True, exist_ok=True)
     home.mkdir(parents=True, exist_ok=True)
+    mpl = root / ".cache" / "matplotlib"
+    mpl.mkdir(parents=True, exist_ok=True)
     env["MODELSCOPE_CACHE"] = str(cache)
     env["MODELSCOPE_HOME"] = str(home)
     env.setdefault("HF_HOME", str(root / ".cache" / "huggingface"))
+    env["MPLCONFIGDIR"] = str(mpl)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    # Official prepare_datasets scripts import packages from GPT_SoVITS/
+    # (for example text.cleaner and feature_extractor) while being launched
+    # by absolute path. Preserve any caller path and prepend both roots.
+    shim_dir = Path(__file__).resolve().parent / "runtime_shims"
+    module_paths = [str(shim_dir), str(root / "GPT_SoVITS"), str(root)]
+    if env.get("PYTHONPATH"):
+        module_paths.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(module_paths)
     return env
 
 
@@ -323,16 +341,18 @@ def clear_clean(base: Path):
     return d
 
 
-def adopt_final(base: Path, final_dir: Path) -> list[str]:
+def adopt_final(base: Path, final_dir: Path, replace_all: bool = True) -> list[str]:
     finals = wavs_in(final_dir)
     if not finals:
         raise HTTPException(500, "UVR5 未产出 clean 人声文件")
-    clean_dir = clear_clean(base)
+    clean_dir = clear_clean(base) if replace_all else (base / "clean")
+    clean_dir.mkdir(parents=True, exist_ok=True)
     cleaned = []
     for f in finals:
         shutil.copy2(f, clean_dir / f.name)
         cleaned.append(f.name)
-    clear_downstream(base)
+    if replace_all:
+        clear_downstream(base)
     return cleaned
 
 
@@ -360,6 +380,17 @@ def list_datasets():
             "duration_hint": round(len(sliced) * 3.0 / 60, 2),  # rough
         })
     return out
+
+@router.delete("/datasets/{name}")
+def delete_dataset(name: str):
+    name = safe_name(name)
+    base = dset(name)
+    if not base.exists():
+        raise HTTPException(404, "数据集不存在")
+    if base.resolve().parent != (DATA / "datasets").resolve():
+        raise HTTPException(400, "非法数据集路径")
+    shutil.rmtree(base)
+    return {"name": name, "deleted": True}
 
 
 @router.get("/datasets/{name}/paths")
@@ -457,6 +488,14 @@ def import_folder(name: str, req: ImportReq):
 class Uvr5Req(BaseModel):
     model: str = ""
     source: str = "raw"
+    files: list[str] = []
+
+@router.get("/datasets/{name}/uvr5/files")
+def uvr5_files(name: str, source: str = "raw"):
+    name = safe_name(name)
+    if source not in ("raw", "clean"):
+        raise HTTPException(400, "source 只能是 raw 或 clean")
+    return {"source": source, "files": [p.name for p in wavs_in(dset(name) / source)]}
 
 
 @router.get("/uvr5/models")
@@ -506,8 +545,20 @@ def uvr5_dataset(name: str, req: Uvr5Req):
         src = base / req.source
         if not wavs_in(src):
             raise HTTPException(400, f"{req.source}/ 没有音频")
+        selected = req.files
+        if not selected:
+            raise HTTPException(400, "单模型处理必须先勾选至少一个素材文件")
+        allowed = {p.name: p for p in wavs_in(src)}
+        if any(Path(x).name != x or x not in allowed for x in selected):
+            raise HTTPException(400, "files 含有不属于输入目录的文件")
+        if not selected:
+            raise HTTPException(400, "请至少选择一个音频文件")
+        temp_src = Path(tempfile.mkdtemp(prefix="uvr5_selected_", dir=str(out_root)))
+        for filename in selected:
+            shutil.copy2(allowed[filename], temp_src / filename)
+        run_src = temp_src
         cmd = [
-            py_exe(cfg), str(script_path(cfg, "uvr5")), str(src),
+            py_exe(cfg), str(script_path(cfg, "uvr5")), str(run_src),
             "--name", name, "--out", str(out_root),
             "--py", py_exe(cfg),
             "--single", "--model", req.model,
@@ -523,11 +574,16 @@ def uvr5_dataset(name: str, req: Uvr5Req):
         ]
 
     def worker(log):
+        if req.model:
+            log(f"单模型选中文件（{len(req.files)}）：{', '.join(req.files)}")
         code, out = run_stream(cmd, str(root), sub_env(cfg), log)
         if code != 0:
             raise RuntimeError(f"UVR5 失败：{out[-1200:]}")
-        cleaned = adopt_final(base, out_root / name / "final")
-        log(f"UVR5 完成：{len(cleaned)} 个 clean 人声 -> {rel_path(base / 'clean')}")
+        cleaned = adopt_final(base, out_root / name / "final", replace_all=not bool(req.files))
+        if temp_src and temp_src.exists():
+            shutil.rmtree(temp_src, ignore_errors=True)
+        mode_text = "增量素材" if req.files else "全量数据集"
+        log(f"UVR5 完成（{mode_text}）：{len(cleaned)} 个 clean 人声 -> {rel_path(base / 'clean')}")
         return {
             "name": name,
             "model": req.model or "chain",
@@ -535,7 +591,7 @@ def uvr5_dataset(name: str, req: Uvr5Req):
             "files": cleaned[:20],
             "clean_dir": str(base / "clean"),
             "chain_dir": str(out_root / name),
-            "cleared": ["sliced", "denoised", "asr", "label.list", "nonlang.list", "excluded.list"],
+            "cleared": [] if req.files else ["sliced", "denoised", "asr", "label.list", "nonlang.list", "excluded.list"],
         }
 
     return start_job("uvr5", name, worker)
@@ -559,6 +615,7 @@ SLICE_PRESETS = {
 
 class SliceReq(BaseModel):
     preset: str = "speech"
+    source: str = "raw"
     threshold: int | None = None
     min_length: int | None = None
     min_interval: int | None = None
@@ -591,8 +648,9 @@ def slice_dataset(name: str, req: SliceReq):
     cfg = load_config()
     require_gsv(cfg, "slice")
     base = dset(name)
-    # prefer clean/ (output of UVR5 chain) if it exists, else raw/
-    src = base / "clean" if wavs_in(base / "clean") else base / "raw"
+    if req.source not in ("raw", "clean"):
+        raise HTTPException(400, "切分输入只能是 raw 或 clean")
+    src = base / req.source
     sliced = base / "sliced"
     inp_files = wavs_in(src)
     if not inp_files:
@@ -847,6 +905,80 @@ class ItemsReq(BaseModel):
     items: list[Item]
 
 
+class ItemEditReq(BaseModel):
+    operation: str
+    files: list[str] = []
+    start_ms: int = 0
+    end_ms: int | None = None
+    output_name: str = ""
+
+
+def _clip_path(base: Path, filename: str) -> Path:
+    if Path(filename).name != filename:
+        raise HTTPException(400, "文件名非法")
+    for folder in (base / "sliced", base / "denoised"):
+        p = folder / filename
+        if p.is_file():
+            return p
+    raise HTTPException(404, f"找不到切片：{filename}")
+
+
+def _remove_clip_refs(base: Path, names: set[str]):
+    for list_name in ("label.list", "nonlang.list", "excluded.list"):
+        p = base / list_name
+        if not p.exists():
+            continue
+        kept = [line for line in _lines(p) if Path(line.split("|", 1)[0]).name not in names]
+        p.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+
+
+@router.post("/datasets/{name}/items/edit")
+def edit_items(name: str, req: ItemEditReq):
+    """Edit derived clips without touching raw/clean source audio."""
+    name = safe_name(name)
+    base = dset(name)
+    if req.operation not in ("trim", "merge", "delete"):
+        raise HTTPException(400, "operation 只能是 trim、merge 或 delete")
+    if not req.files:
+        raise HTTPException(400, "请至少选择一个切片")
+    paths = [_clip_path(base, x) for x in req.files]
+    if req.operation == "delete":
+        for p in paths:
+            p.unlink()
+        _remove_clip_refs(base, set(req.files))
+        return {"operation": "delete", "files": req.files}
+
+    import soundfile as sf
+    import numpy as np
+    arrays, sr, channels = [], None, None
+    for p in paths:
+        data, rate = sf.read(str(p), always_2d=True, dtype="float32")
+        if sr is None:
+            sr, channels = rate, data.shape[1]
+        elif rate != sr or data.shape[1] != channels:
+            raise HTTPException(400, "选中的切片采样率或声道数不一致")
+        if req.operation == "trim":
+            start = max(0, int(req.start_ms * rate / 1000))
+            end = data.shape[0] if req.end_ms is None else min(data.shape[0], int(req.end_ms * rate / 1000))
+            if end <= start:
+                raise HTTPException(400, "裁剪范围无效")
+            data = data[start:end]
+        arrays.append(data)
+    if req.operation == "merge" and len(arrays) < 2:
+        raise HTTPException(400, "合并至少需要两个切片")
+    out = paths[0] if req.operation == "trim" else paths[0].with_name(req.output_name or f"merged_{uuid.uuid4().hex[:8]}.wav")
+    if out.suffix.lower() != ".wav":
+        out = out.with_suffix(".wav")
+    sf.write(str(out), arrays[0] if req.operation == "trim" else np.concatenate(arrays, axis=0), sr)
+    old = set(req.files)
+    for p in paths:
+        if p != out and p.exists():
+            p.unlink()
+    if req.operation == "merge":
+        _remove_clip_refs(base, old)
+    return {"operation": req.operation, "file": out.name, "removed": sorted(old - {out.name})}
+
+
 @router.post("/datasets/{name}/items")
 def set_items(name: str, req: ItemsReq):
     name = safe_name(name)
@@ -892,6 +1024,147 @@ def get_clip(name: str, path: str):
 
 
 # --------------------------------------------------------------------------- #
+# official GPT-SoVITS dataset formatting (1A/1B/1C)
+# --------------------------------------------------------------------------- #
+class PrepareReq(BaseModel):
+    dataset: str
+    version: str = "v2"
+    stage: str = "all"
+    gpu: str = "0"
+    bert_path: str = ""
+    hubert_path: str = ""
+    pretrained_sovits: str = ""
+
+
+def _model_path(root: Path, rel: str) -> str:
+    p = Path(rel)
+    return str(p if p.is_absolute() else root / p)
+
+
+def _default_pretrained(root: Path, version: str) -> tuple[str, str]:
+    sovits = {
+        "v1": "GPT_SoVITS/pretrained_models/s2G488k.pth",
+        "v2": "GPT_SoVITS/pretrained_models/gsv-v2final-pretrained/s2G2333k.pth",
+        "v2Pro": "GPT_SoVITS/pretrained_models/v2Pro/s2Gv2Pro.pth",
+        "v2ProPlus": "GPT_SoVITS/pretrained_models/v2Pro/s2Gv2ProPlus.pth",
+        "v3": "GPT_SoVITS/pretrained_models/s2Gv3.pth",
+        "v4": "GPT_SoVITS/pretrained_models/gsv-v4-pretrained/s2Gv4.pth",
+    }.get(version, "GPT_SoVITS/pretrained_models/gsv-v2final-pretrained/s2G2333k.pth")
+    return _model_path(root, sovits), _model_path(root, "GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large")
+
+
+def _merge_parts(out_dir: Path, stem: str, suffix: str, parts: int) -> Path:
+    merged = out_dir / f"{stem}{suffix}"
+    rows: list[str] = []
+    for idx in range(parts):
+        part = out_dir / f"{stem}-{idx}{suffix}"
+        if not part.exists():
+            raise RuntimeError(f"官方脚本没有生成分片文件：{part}")
+        rows.extend(part.read_text(encoding="utf-8").strip("\n").splitlines())
+        part.unlink()
+    merged.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    return merged
+
+
+def _write_train_configs(root: Path, base: Path, exp_dir: Path, version: str, epochs_s1: int = 20, epochs_s2: int = 8):
+    """Create the two configs produced by the official 1B controls."""
+    s1_template = root / "GPT_SoVITS" / "configs" / ("s1longer.yaml" if version == "v1" else "s1longer-v2.yaml")
+    s2_template = root / "GPT_SoVITS" / "configs" / ("s2.json" if version not in {"v2Pro", "v2ProPlus"} else f"s2{version}.json")
+    if not s1_template.exists() or not s2_template.exists():
+        raise RuntimeError("GPT-SoVITS 官方训练模板缺失")
+    s1 = yaml.safe_load(s1_template.read_text(encoding="utf-8"))
+    s1["train"].update({"epochs": epochs_s1, "batch_size": 1, "if_save_latest": True,
+                         "if_save_every_weights": True, "save_every_n_epoch": 4,
+                         "half_weights_save_dir": str(root / ("GPT_weights_v2" if version != "v1" else "GPT_weights")),
+                         "exp_name": base.name})
+    # Windows DataLoader workers can terminate the CUDA process with an access
+    # violation. Keep the official data path while using the safe single worker.
+    s1["data"]["num_workers"] = 0
+    s1["train_semantic_path"] = str(exp_dir / "6-name2semantic.tsv")
+    s1["train_phoneme_path"] = str(exp_dir / "2-name2text.txt")
+    s1["output_dir"] = str(exp_dir / f"logs_s1_{version}")
+    Path(s1["train"]["half_weights_save_dir"]).mkdir(parents=True, exist_ok=True)
+    (base / "s1.yaml").write_text(yaml.safe_dump(s1, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+    s2 = json.loads(s2_template.read_text(encoding="utf-8"))
+    pretrained_g = _default_pretrained(root, version)[0]
+    s2["train"].update({"epochs": epochs_s2, "batch_size": 1, "pretrained_s2G": pretrained_g,
+                         "pretrained_s2D": pretrained_g.replace("s2G", "s2D"),
+                         "if_save_latest": True, "if_save_every_weights": True,
+                         "save_every_epoch": 4, "gpu_numbers": "0", "grad_ckpt": False})
+    s2["model"]["version"] = version
+    s2["data"]["exp_dir"] = str(exp_dir)
+    s2["s2_ckpt_dir"] = str(exp_dir)
+    s2["save_weight_dir"] = str(root / ("SoVITS_weights_v2" if version != "v1" else "SoVITS_weights"))
+    s2["name"] = base.name
+    s2["version"] = version
+    Path(s2["save_weight_dir"]).mkdir(parents=True, exist_ok=True)
+    (exp_dir / f"logs_s2_{version}").mkdir(parents=True, exist_ok=True)
+    (base / "s2.json").write_text(json.dumps(s2, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+@router.post("/train/prepare")
+def train_prepare(req: PrepareReq):
+    cfg = load_config()
+    require_gsv(cfg, "prep_text", "prep_ssl", "prep_semantic")
+    name = safe_name(req.dataset)
+    base = dset(name)
+    label = base / "label.list"
+    wav_dir = base / "sliced"
+    if not label.exists() or not wavs_in(wav_dir):
+        raise HTTPException(400, "数据集缺少 label.list 或 sliced 音频，请先完成切分和标注")
+    stage = req.stage.lower().strip()
+    if stage not in {"text", "ssl", "semantic", "all"}:
+        raise HTTPException(400, "stage 只能是 text、ssl、semantic 或 all")
+    root = Path(cfg["root"])
+    exp_dir = root / "logs" / name
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    sovits_default, bert_default = _default_pretrained(root, req.version)
+    bert = req.bert_path.strip() or bert_default
+    hubert = req.hubert_path.strip() or _model_path(root, "GPT_SoVITS/pretrained_models/chinese-hubert-base")
+    sovits = req.pretrained_sovits.strip() or sovits_default
+    gpu = req.gpu.strip() or "0"
+    parts = [x for x in gpu.split("-") if x.strip()] or ["0"]
+
+    def worker(log):
+        env_base = sub_env(cfg)
+        common = {"inp_text": str(label), "inp_wav_dir": str(wav_dir), "exp_name": name,
+                  "opt_dir": str(exp_dir), "version": req.version, "is_half": "True"}
+
+        def run_script(key: str, extra: dict):
+            for idx, gpu_id in enumerate(parts):
+                env = {**env_base, **common, **extra, "i_part": str(idx), "all_parts": str(len(parts)),
+                       "_CUDA_VISIBLE_DEVICES": gpu_id}
+                rc, _ = run_stream([py_exe(cfg), "-s", str(script_path(cfg, key))], str(root), env, log)
+                if rc != 0:
+                    raise RuntimeError(f"官方步骤 {key} 失败，退出码 {rc}")
+
+        if stage in {"text", "all"}:
+            run_script("prep_text", {"bert_pretrained_dir": bert})
+            _merge_parts(exp_dir, "2-name2text", ".txt", len(parts))
+            log("1Aa 文本与 BERT 特征完成")
+        if stage in {"ssl", "all"}:
+            run_script("prep_ssl", {"cnhubert_base_dir": hubert, "sv_path": str(root / "GPT_SoVITS" / "pretrained_models" / "sv" / "pretrained_eres2netv2w24s4ep4.ckpt")})
+            log("1Ab HuBERT/SSL 特征完成")
+        if stage in {"semantic", "all"}:
+            run_script("prep_semantic", {"pretrained_s2G": sovits, "s2config_path": str(root / "GPT_SoVITS" / "configs" / "s2.json")})
+            _merge_parts(exp_dir, "6-name2semantic", ".tsv", len(parts))
+            semantic = exp_dir / "6-name2semantic.tsv"
+            if not semantic.read_text(encoding="utf-8").startswith("item_name\tsemantic_audio"):
+                semantic.write_text("item_name\tsemantic_audio\n" + semantic.read_text(encoding="utf-8"), encoding="utf-8")
+            log("1Ac 语义 Token 完成")
+        if stage == "all":
+            _write_train_configs(root, base, exp_dir, req.version)
+            log("1Aabc 完成，已生成 s1.yaml 和 s2.json，可直接进入 1B 训练")
+        return {"dataset": name, "stage": stage, "exp_dir": str(exp_dir), "prepared": True,
+                "text": (exp_dir / "2-name2text.txt").exists(), "ssl": (exp_dir / "4-cnhubert").exists(),
+                "semantic": (exp_dir / "6-name2semantic.tsv").exists(),
+                "configs": [(base / "s1.yaml").exists(), (base / "s2.json").exists()]}
+
+    return start_job("train_prepare", name, worker)
+
+
+# --------------------------------------------------------------------------- #
 # training
 # --------------------------------------------------------------------------- #
 class TrainReq(BaseModel):
@@ -900,6 +1173,9 @@ class TrainReq(BaseModel):
     s1_epochs: int = 20
     s2_epochs: int = 8
     batch_size: int = 1
+    save_every_epoch: int = 4
+    gpu: str = "0"
+    from_stage: str = "all"  # all or s2, useful after a completed s1 run
 
 
 def append_log(line: str):
@@ -928,20 +1204,53 @@ def train_start(req: TrainReq):
     base = dset(name)
     if not (base / "label.list").exists():
         raise HTTPException(400, "数据集还没有标注，请先完成打标")
+    cfg_missing = [p.name for p in (base / "s1.yaml", base / "s2.json") if not p.exists()]
+    exp_dir = Path(cfg["root"]) / "logs" / name
+    artifact_missing = [p.name for p in (exp_dir / "2-name2text.txt", exp_dir / "6-name2semantic.tsv") if not p.exists()]
+    if not (exp_dir / "4-cnhubert").is_dir():
+        artifact_missing.append("4-cnhubert")
+    missing = cfg_missing + artifact_missing
+    if missing:
+        raise HTTPException(400, f"缺少训练准备产物：{', '.join(missing)}。请先在本页运行官方 1A 格式化")
+
+    # Apply the 1B controls to the official configs before launching either
+    # script. The files remain inspectable and can be rerun outside this UI.
+    s1_data = yaml.safe_load((base / "s1.yaml").read_text(encoding="utf-8"))
+    s1_data.setdefault("train", {}).update({
+        "epochs": max(1, req.s1_epochs), "batch_size": max(1, req.batch_size),
+        "save_every_n_epoch": max(1, req.save_every_epoch),
+    })
+    (base / "s1.yaml").write_text(yaml.safe_dump(s1_data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    s2_data = json.loads((base / "s2.json").read_text(encoding="utf-8"))
+    s2_data.setdefault("train", {}).update({
+        "epochs": max(1, req.s2_epochs), "batch_size": max(1, req.batch_size),
+        "save_every_epoch": max(1, req.save_every_epoch), "gpu_numbers": req.gpu or "0",
+    })
+    (base / "s2.json").write_text(json.dumps(s2_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
     s1, s2 = build_train_commands(cfg, req, base)
 
     def runner():
         train_state.update({"running": True, "start": time.time(), "returncode": None, "cmd": s1})
         append_log(f"=== train start {time.strftime('%H:%M:%S')} ===")
-        for idx, cmd in enumerate([s1, s2], 1):
+        commands = [s1, s2] if req.from_stage != "s2" else [s2]
+        for idx, cmd in enumerate(commands, 1):
             append_log(f"--- step {idx}: {cmd}")
             train_state["cmd"] = cmd
             try:
-                p = subprocess.Popen(cmd, shell=True, cwd=cfg["root"], env=sub_env(cfg), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                train_env = sub_env(cfg)
+                train_env["CUDA_VISIBLE_DEVICES"] = (req.gpu or "0").replace("-", ",")
+                p = subprocess.Popen(cmd, shell=True, cwd=cfg["root"], env=train_env,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                     text=True, encoding="utf-8", errors="replace")
                 train_state["pid"] = p.pid
                 for line in p.stdout:
-                    append_log(line.rstrip())
+                    line = line.rstrip()
+                    # Keep the web UI log compact during long training runs.
+                    if ("ERROR" in line or "Traceback" in line or "failed" in line.lower()
+                            or "Saving model" in line or "start training" in line
+                            or "Epoch" in line or "100%" in line):
+                        append_log(line)
                 p.wait()
                 train_state["returncode"] = p.returncode
                 if p.returncode != 0:
