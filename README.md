@@ -18,7 +18,7 @@
 
 ```powershell
 cd C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\voice-studio
-.\start-backend.cmd      # 后端 8765；首次自动建 venv 装依赖
+.\start-backend.cmd      # 后端 8765，自动启动 GPT-SoVITS api_v2（9880）
 .\start-frontend.cmd     # 前端 5173（另一个窗口）
 ```
 
@@ -26,7 +26,14 @@ cd C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\voice-studio
 
 默认 `VOICE_STUDIO_ENGINE=auto`：探测到 9880 端口的 GPT-SoVITS 就用它，否则用 Mock。
 
-**要用真人 TTS**（时间线里的“重新生成/试听”走 GPT-SoVITS），再开一个窗口先起官方 api_v2：
+`start-backend.cmd` 现在会：
+- 检查 9880 是否已有服务；没有的话按 `backend/data/gsv_config.json` 里的 GPT-SoVITS 路径自动启动 `serve.py`
+- 等 9880 就绪后再启动后端
+- 后端退出时一起关闭自己启动的 api_v2
+- 不想启动 TTS：`.\start-backend.cmd -NoTts`，或 `.\start-backend.cmd -Engine mock`
+- 想把 TTS 日志放在单独窗口：先手动启动 `serve.py`，脚本发现 9880 已占用就不会重复启动
+
+手动启动 api_v2（单独窗口时）：
 
 ```powershell
 cd C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits
