@@ -369,7 +369,7 @@ def clear_downstream(base: Path):
         d = base / sub
         if d.exists():
             shutil.rmtree(d)
-    for f in ("label.list", "nonlang.list", "excluded.list"):
+    for f in ("label.list", "nonlang.list", "excluded.list", ANNOTATIONS_FILE):
         p = base / f
         if p.exists():
             p.unlink()
@@ -639,7 +639,7 @@ def uvr5_dataset(name: str, req: Uvr5Req):
             "files": cleaned[:20],
             "clean_dir": str(base / "clean"),
             "chain_dir": str(out_root / name),
-            "cleared": [] if req.files else ["sliced", "denoised", "asr", "label.list", "nonlang.list", "excluded.list"],
+            "cleared": [] if req.files else ["sliced", "denoised", "asr", "label.list", "nonlang.list", "excluded.list", ANNOTATIONS_FILE],
         }
 
     return start_job("uvr5", name, worker)
@@ -777,7 +777,7 @@ def denoise_dataset(name: str):
             d = base / sub
             if d.exists():
                 shutil.rmtree(d)
-        for f in ("label.list", "nonlang.list", "excluded.list"):
+        for f in ("label.list", "nonlang.list", "excluded.list", ANNOTATIONS_FILE):
             pth = base / f
             if pth.exists():
                 pth.unlink()
@@ -880,6 +880,33 @@ def set_label(name: str, req: LabelReq):
     return {"name": name, "lines": len([x for x in req.content.splitlines() if x.strip()])}
 
 
+class TypeReq(BaseModel):
+    top: str
+    name: str
+
+
+@router.get("/datasets/{name}/types")
+def get_types(name: str):
+    name = safe_name(name)
+    return {"name": name, "types": _load_types(dset(name))}
+
+
+@router.post("/datasets/{name}/types")
+def add_type(name: str, req: TypeReq):
+    name = safe_name(name)
+    top = req.top.strip()
+    label = req.name.strip()
+    if top not in ("speech", "nonlang"):
+        raise HTTPException(400, "top 只能是 speech 或 nonlang")
+    if not label:
+        raise HTTPException(400, "类型名称不能为空")
+    types = _load_types(dset(name))
+    if label not in types[top]:
+        types[top].append(label)
+        _save_types(dset(name), types)
+    return {"name": name, "types": types}
+
+
 def _lines(p: Path):
     return [x for x in p.read_text(encoding="utf-8", errors="ignore").splitlines() if x.strip()] if p.exists() else []
 
@@ -897,12 +924,94 @@ def _label_maps(base: Path):
     return labels, nonlang, excluded
 
 
+DEFAULT_TYPES = {
+    "speech": ["常态", "欣喜", "平淡", "沮丧"],
+    "nonlang": ["笑", "呼气", "啵啵", "叹气"],
+}
+TYPES_FILE = "types.json"
+ANNOTATIONS_FILE = "annotations.json"
+
+
+def _load_annotations(base: Path) -> dict:
+    p = base / ANNOTATIONS_FILE
+    if not p.exists():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_annotations(base: Path, data: dict):
+    p = base / ANNOTATIONS_FILE
+    # only keep entries that actually carry a type
+    clean = {k: v for k, v in data.items() if isinstance(v, dict) and (v.get("type") or "").strip()}
+    if clean:
+        p.write_text(json.dumps(clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    elif p.exists():
+        p.unlink()
+
+
+def _load_types(base: Path) -> dict:
+    types = {k: list(v) for k, v in DEFAULT_TYPES.items()}
+    p = base / TYPES_FILE
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            for top in types:
+                for name in data.get(top, []):
+                    if isinstance(name, str) and name.strip() and name.strip() not in types[top]:
+                        types[top].append(name.strip())
+        except Exception:
+            pass
+    return types
+
+
+def _save_types(base: Path, types: dict):
+    (base / TYPES_FILE).write_text(json.dumps(types, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def _remove_annotations(base: Path, names: set[str]):
+    data = _load_annotations(base)
+    for n in names:
+        data.pop(n, None)
+    _save_annotations(base, data)
+
+
+def _append_ref(base: Path, status: str, line: str):
+    file_name = {"label": "label.list", "nonlang": "nonlang.list", "excluded": "excluded.list"}.get(status)
+    if not file_name:
+        return
+    p = base / file_name
+    old = p.read_text(encoding="utf-8") if p.exists() else ""
+    p.write_text((old if old.endswith("\n") or not old else old + "\n") + line + "\n", encoding="utf-8")
+
+
+def _next_split_path(p: Path) -> Path:
+    for i in range(100):
+        cand = p.with_name(f"{p.stem}_{i:02d}.wav")
+        if not cand.exists():
+            return cand
+    return p.with_name(f"{p.stem}_{uuid.uuid4().hex[:8]}.wav")
+
+
+def _audio_duration(path: Path) -> float:
+    try:
+        import soundfile as sf
+
+        return round(float(sf.info(str(path)).duration), 3)
+    except Exception:
+        return 0.0
+
+
 @router.get("/datasets/{name}/items")
 def list_items(name: str):
     """Per-clip view of a dataset for the sentence-by-sentence labeling UI."""
     name = safe_name(name)
     base = dset(name)
     labels, nonlang, excluded = _label_maps(base)
+    annotations = _load_annotations(base)
 
     source = None
     if labels:
@@ -934,10 +1043,13 @@ def list_items(name: str):
             "rel": f"{source.name}/{f.name}",
             "text": text,
             "status": status,
+            "type": (annotations.get(f.name) or {}).get("type", ""),
             "speaker": entry["speaker"] if entry else source.name,
             "lang": entry["lang"] if entry else "ZH",
+            "duration": _audio_duration(f),
         })
-    return {"name": name, "source": source.name, "items": items, "count": len(items)}
+    return {"name": name, "source": source.name, "types": _load_types(base),
+            "items": items, "count": len(items)}
 
 
 class Item(BaseModel):
@@ -947,6 +1059,7 @@ class Item(BaseModel):
     status: str = "label"
     speaker: str = ""
     lang: str = "ZH"
+    type: str | None = None
 
 
 class ItemsReq(BaseModel):
@@ -958,6 +1071,8 @@ class ItemEditReq(BaseModel):
     files: list[str] = []
     start_ms: int = 0
     end_ms: int | None = None
+    split_ms: int = 0
+    interval_ms: int = 0
     output_name: str = ""
 
 
@@ -985,8 +1100,8 @@ def edit_items(name: str, req: ItemEditReq):
     """Edit derived clips without touching raw/clean source audio."""
     name = safe_name(name)
     base = dset(name)
-    if req.operation not in ("trim", "merge", "delete"):
-        raise HTTPException(400, "operation 只能是 trim、merge 或 delete")
+    if req.operation not in ("trim", "merge", "split", "delete"):
+        raise HTTPException(400, "operation 只能是 trim、merge、split 或 delete")
     if not req.files:
         raise HTTPException(400, "请至少选择一个切片")
     paths = [_clip_path(base, x) for x in req.files]
@@ -994,10 +1109,64 @@ def edit_items(name: str, req: ItemEditReq):
         for p in paths:
             p.unlink()
         _remove_clip_refs(base, set(req.files))
+        _remove_annotations(base, set(req.files))
         return {"operation": "delete", "files": req.files}
+
+    if req.operation == "split":
+        if len(paths) != 1:
+            raise HTTPException(400, "拆分只能选择一个切片")
+        import soundfile as sf
+
+        p = paths[0]
+        data, rate = sf.read(str(p), always_2d=True, dtype="float32")
+        cut = int(req.split_ms * rate / 1000)
+        if cut <= 0 or cut >= data.shape[0]:
+            raise HTTPException(400, "刀口必须在音频内部")
+        new = _next_split_path(p)
+        sf.write(str(p), data[:cut], rate)
+        sf.write(str(new), data[cut:], rate)
+
+        labels, nonlang, excluded = _label_maps(base)
+        annotations = _load_annotations(base)
+        name0 = Path(req.files[0]).name
+        entry = labels.get(name0)
+        status = "label" if entry else ("nonlang" if name0 in nonlang else ("excluded" if name0 in excluded else "unlabeled"))
+        _remove_clip_refs(base, {name0})
+        _remove_annotations(base, {name0})
+        if entry:
+            line = f"{p}|{entry['speaker']}|{entry['lang']}|{entry['text']}"
+            line2 = f"{new}|{entry['speaker']}|{entry['lang']}|{entry['text']}"
+            _append_ref(base, "label", line)
+            _append_ref(base, "label", line2)
+        elif status in ("nonlang", "excluded"):
+            _append_ref(base, status, str(p))
+            _append_ref(base, status, str(new))
+        old_type = ((annotations.get(name0) or {}).get("type") or "").strip()
+        if old_type:
+            meta = _load_annotations(base)
+            meta[p.name] = {"type": old_type}
+            meta[new.name] = {"type": old_type}
+            _save_annotations(base, meta)
+        return {"operation": "split", "files": [p.name, new.name], "file": new.name,
+                "status": status, "text": entry["text"] if entry else ""}
 
     import soundfile as sf
     import numpy as np
+
+    if req.operation == "trim":
+        p = paths[0]
+        data, rate = sf.read(str(p), always_2d=True, dtype="float32")
+        start = max(0, int(req.start_ms * rate / 1000))
+        end = data.shape[0] if req.end_ms is None else min(data.shape[0], int(req.end_ms * rate / 1000))
+        if end <= start:
+            raise HTTPException(400, "裁剪范围无效")
+        sf.write(str(p), data[start:end], rate)
+        return {"operation": "trim", "file": p.name, "removed": []}
+
+    # merge: preserve the audio and concatenate the texts of the selected
+    # labels (same behaviour as official tools/subfix_webui.py).
+    if len(paths) < 2:
+        raise HTTPException(400, "合并至少需要两个切片")
     arrays, sr, channels = [], None, None
     for p in paths:
         data, rate = sf.read(str(p), always_2d=True, dtype="float32")
@@ -1005,32 +1174,62 @@ def edit_items(name: str, req: ItemEditReq):
             sr, channels = rate, data.shape[1]
         elif rate != sr or data.shape[1] != channels:
             raise HTTPException(400, "选中的切片采样率或声道数不一致")
-        if req.operation == "trim":
-            start = max(0, int(req.start_ms * rate / 1000))
-            end = data.shape[0] if req.end_ms is None else min(data.shape[0], int(req.end_ms * rate / 1000))
-            if end <= start:
-                raise HTTPException(400, "裁剪范围无效")
-            data = data[start:end]
         arrays.append(data)
-    if req.operation == "merge" and len(arrays) < 2:
-        raise HTTPException(400, "合并至少需要两个切片")
-    out = paths[0] if req.operation == "trim" else paths[0].with_name(req.output_name or f"merged_{uuid.uuid4().hex[:8]}.wav")
+    interval = max(0, int(req.interval_ms))
+    gap = np.zeros((int(sr * interval / 1000), channels), dtype=np.float32) if interval else None
+    pieces = []
+    for i, arr in enumerate(arrays):
+        if i and gap is not None:
+            pieces.append(gap)
+        pieces.append(arr)
+    out = paths[0].with_name(req.output_name or f"merged_{uuid.uuid4().hex[:8]}.wav")
     if out.suffix.lower() != ".wav":
         out = out.with_suffix(".wav")
-    sf.write(str(out), arrays[0] if req.operation == "trim" else np.concatenate(arrays, axis=0), sr)
-    old = set(req.files)
+    sf.write(str(out), np.concatenate(pieces, axis=0), sr)
+
+    labels, nonlang, excluded = _label_maps(base)
+    annotations = _load_annotations(base)
+    ordered = [Path(x).name for x in req.files]
+    label_entries = [labels[n] for n in ordered if n in labels]
+    has_excl = any(n in excluded for n in ordered)
+    has_nonlang = any(n in nonlang for n in ordered)
+    if has_excl:
+        status, text = "excluded", ""
+    elif label_entries:
+        status, text = "label", "".join(e["text"].strip() for e in label_entries)
+    elif has_nonlang:
+        status, text = "nonlang", ""
+    else:
+        status, text = "unlabeled", ""
+    speaker = label_entries[0]["speaker"] if label_entries else base.name
+    lang = label_entries[0]["lang"] if label_entries else "ZH"
+    old_types = [((annotations.get(n) or {}).get("type") or "").strip() for n in ordered]
+    merged_type = old_types[0] if old_types and all(t == old_types[0] for t in old_types) else ""
+
+    old = set(ordered)
     for p in paths:
         if p != out and p.exists():
             p.unlink()
-    if req.operation == "merge":
-        _remove_clip_refs(base, old)
-    return {"operation": req.operation, "file": out.name, "removed": sorted(old - {out.name})}
+    _remove_clip_refs(base, old)
+    _remove_annotations(base, old)
+    if status == "label":
+        _append_ref(base, "label", f"{out}|{speaker}|{lang}|{text}")
+    elif status in ("nonlang", "excluded"):
+        _append_ref(base, status, str(out))
+    if merged_type:
+        meta = _load_annotations(base)
+        meta[out.name] = {"type": merged_type}
+        _save_annotations(base, meta)
+    return {"operation": "merge", "file": out.name, "text": text, "status": status,
+            "type": merged_type, "removed": sorted(old - {out.name})}
 
 
 @router.post("/datasets/{name}/items")
 def set_items(name: str, req: ItemsReq):
     name = safe_name(name)
     base = dset(name)
+    old_annotations = _load_annotations(base)
+    new_annotations = {}
     label_lines, nonlang, excluded = [], [], []
     for it in req.items:
         status = it.status if it.status in ("label", "nonlang", "excluded", "unlabeled") else "label"
@@ -1039,6 +1238,10 @@ def set_items(name: str, req: ItemsReq):
         text = it.text.strip()
         if status == "label" and not text:
             status = "nonlang"
+        fname = Path(it.path).name
+        type_value = (old_annotations.get(fname) or {}).get("type", "") if it.type is None else it.type.strip()
+        if type_value:
+            new_annotations[fname] = {"type": type_value}
         if status == "label":
             spk = it.speaker or "sliced"
             lang = it.lang or "ZH"
@@ -1051,7 +1254,9 @@ def set_items(name: str, req: ItemsReq):
     (base / "label.list").write_text("\n".join(label_lines) + ("\n" if label_lines else ""), encoding="utf-8")
     (base / "nonlang.list").write_text("\n".join(nonlang) + ("\n" if nonlang else ""), encoding="utf-8")
     (base / "excluded.list").write_text("\n".join(excluded) + ("\n" if excluded else ""), encoding="utf-8")
-    return {"name": name, "label": len(label_lines), "nonlang": len(nonlang), "excluded": len(excluded)}
+    _save_annotations(base, new_annotations)
+    return {"name": name, "label": len(label_lines), "nonlang": len(nonlang), "excluded": len(excluded),
+            "types": _load_types(base)}
 
 
 @router.get("/datasets/{name}/clip")

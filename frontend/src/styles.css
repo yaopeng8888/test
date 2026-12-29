@@ -355,8 +355,10 @@ button.mini {
 
 .label-timeline-view { min-height: 100vh; background: #101318; color: #e6e8eb; }
 .label-timeline-help { padding: 12px 18px; color: #aab4c3; border-bottom: 1px solid #29313d; }
-.label-edit-bar { display: flex; gap: 10px; padding: 10px 18px; border-bottom: 1px solid #29313d; }
+.label-edit-bar { display: flex; align-items: center; gap: 10px; padding: 10px 18px; border-bottom: 1px solid #29313d; }
 .label-edit-bar textarea { flex: 1; min-height: 42px; resize: vertical; background: #1a202a; color: #e6e8eb; border: 1px solid #354154; border-radius: 5px; padding: 8px; }
+.label-edit-bar select { background: #1a202a; color: #e6e8eb; border: 1px solid #354154; border-radius: 5px; padding: 7px; }
+.label-edit-bar .hint { min-width: 110px; }
 .label-timeline-texts { display: flex; gap: 8px; padding: 12px 18px; overflow-x: auto; border-bottom: 1px solid #29313d; }
 .label-text { min-width: 180px; max-width: 260px; padding: 8px 10px; border: 1px solid #354154; border-radius: 6px; cursor: pointer; background: #1a202a; }
 .label-text.selected { border-color: #55c7a5; background: #203c37; }
