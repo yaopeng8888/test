@@ -101,22 +101,20 @@ export default function App() {
       if (/^轨道\s*\d*$/i.test(t.name) || /^track\s*\d*$/i.test(t.name)) continue
       names.add(t.name)
     }
-    if (!singleRole) {
-      for (const raw of script.split(/\r?\n/)) {
-        const line = raw.trim()
-        if (!line) continue
-        for (const sep of ['：', ':']) {
-          const idx = line.indexOf(sep)
-          if (idx > 0 && idx <= 16 && line.slice(idx + 1).trim()) {
-            const head = line.slice(0, idx).replace(/[（(].*?[）)]/g, '').trim()
-            if (head) names.add(head)
-            break
-          }
+    for (const raw of script.split(/\r?\n/)) {
+      const line = raw.trim()
+      if (!line) continue
+      for (const sep of ['：', ':']) {
+        const idx = line.indexOf(sep)
+        if (idx > 0 && idx <= 16 && line.slice(idx + 1).trim()) {
+          const head = line.slice(0, idx).replace(/[（(].*?[）)]/g, '').trim()
+          if (head) names.add(head)
+          break
         }
       }
     }
     return Array.from(names)
-  }, [defaultRole, tracks, clips, script, singleRole])
+  }, [defaultRole, tracks, clips, script])
 
   const refreshVoices = useCallback(() => {
     getVoices()
@@ -507,11 +505,18 @@ export default function App() {
                 <div className="panel-title" style={{ marginTop: 12 }}>台本</div>
                 <div className="row" style={{ margin: '4px 0' }}>
                   <label>默认角色</label>
-                  <input list="role-options" value={defaultRole} onChange={(e) => setDefaultRole(e.target.value)}
-                    placeholder="没有「角色：」前缀的行用这个角色" />
-                  <datalist id="role-options">
-                    {roleOptions.map((r) => <option key={r} value={r} />)}
-                  </datalist>
+                  <select value={defaultRole} onChange={(e) => {
+                    const val = e.target.value
+                    if (val === '__new__') {
+                      const name = window.prompt('新角色名称', '')
+                      if (name?.trim()) setDefaultRole(name.trim())
+                      return
+                    }
+                    setDefaultRole(val)
+                  }}>
+                    {roleOptions.map((r) => <option key={r} value={r}>{r}</option>)}
+                    <option value="__new__">＋ 新建角色…</option>
+                  </select>
                 </div>
                 <label style={{ display: 'flex', alignItems: 'center', gap: 6, margin: '4px 0', fontSize: 11, color: '#8b95a1', cursor: 'pointer' }}>
                   <input type="checkbox" checked={singleRole} onChange={(e) => setSingleRole(e.target.checked)} />
@@ -600,8 +605,20 @@ export default function App() {
                 <>
                   <div className="detail-head">
                     <span className="k">角色</span>
-                    <input className="role-input" list="role-options" value={selected.role} onFocus={beginEdit} onBlur={endEdit}
-                      onChange={(e) => patch(selected.id, { role: e.target.value }, false)} />
+                    <select className="role-input" value={selected.role} onFocus={beginEdit} onBlur={endEdit}
+                      onChange={(e) => {
+                        const val = e.target.value
+                        if (val === '__new__') {
+                          const name = window.prompt('新角色名称', '')
+                          if (name?.trim()) patch(selected.id, { role: name.trim() }, false)
+                          return
+                        }
+                        patch(selected.id, { role: val }, false)
+                      }}>
+                      {roleOptions.map((r) => <option key={r} value={r}>{r}</option>)}
+                      {!roleOptions.includes(selected.role) && <option value={selected.role}>{selected.role}</option>}
+                      <option value="__new__">＋ 新建角色…</option>
+                    </select>
                     <span className="k">模式</span>
                     <select value={selected.mode} onChange={(e) => patch(selected.id, { mode: e.target.value as Mode })}>
                       {(Object.keys(MODE_LABEL) as Mode[]).map((m) => (
