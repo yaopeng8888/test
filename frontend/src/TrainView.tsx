@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 type Model = {
   path: string; name: string; size: number
@@ -8,6 +8,7 @@ type Model = {
 }
 type Status = { running: boolean; pid: number | null; cmd: string; returncode: number | null; log_size: number }
 type PrepJob = { job_id: string }
+type RefItem = { file: string; path: string; rel: string; text: string; status: string }
 
 const API = '/api/gsv'
 
@@ -44,8 +45,11 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
   const [gpt, setGpt] = useState('')
   const [refAudio, setRefAudio] = useState('')
   const [promptText, setPromptText] = useState('')
+  const [noPromptText, setNoPromptText] = useState(false)
+  const [refItems, setRefItems] = useState<RefItem[]>([])
   const [whisperRef, setWhisperRef] = useState('')
   const [whisperPrompt, setWhisperPrompt] = useState('')
+  const refFileRef = useRef<HTMLInputElement>(null)
 
   const sovitsModels = models.filter((m) => m.kind === 'sovits')
   const gptModels = models.filter((m) => m.kind === 'gpt')
@@ -60,6 +64,13 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
       setGpt(gptModels[0]?.path || '')
     }
   }, [models, sovits, gpt])
+
+  useEffect(() => {
+    if (!dataset) { setRefItems([]); return }
+    req(`/datasets/${encodeURIComponent(dataset)}/items`)
+      .then((r) => setRefItems((r.items || []).filter((it: any) => it.status === 'label' && (it.text || '').trim())))
+      .catch(() => setRefItems([]))
+  }, [dataset])
 
   const refresh = useCallback(async () => {
     try {
@@ -122,19 +133,43 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
     return () => clearInterval(t)
   }, [prepJob, refresh])
 
+  async function uploadRef(files: FileList | null) {
+    const f = files?.[0]
+    if (!f) return
+    const fd = new FormData()
+    fd.append('file', f)
+    try {
+      const r = await req('/refs/upload', { method: 'POST', body: fd })
+      setRefAudio(r.path)
+      setLog(`参考音频已选择：${r.name}`)
+    } catch (e: any) { setLog(`参考音频上传失败：${e.message}`) }
+  }
+
+  function pickRef(item: RefItem) {
+    setRefAudio(item.path)
+    setPromptText(item.text || '')
+    setNoPromptText(false)
+    setLog(`已选择参考片段：${item.text}`)
+  }
+
   async function register() {
     if (!voice || !sovits || !gpt) { setLog('请填音色名并选择 SoVITS / GPT 模型'); return }
+    if (!refAudio.trim()) { setLog('请先选择参考音频（3–10 秒）'); return }
     try {
       const r = await req('/train/register', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          voice, sovits, gpt, ref_audio: refAudio, prompt_text: promptText,
+          voice, sovits, gpt, ref_audio: refAudio, prompt_text: noPromptText ? '' : promptText,
           whisper_ref: whisperRef, whisper_prompt: whisperPrompt,
         }),
       })
       setLog(`音色「${r.voice}」已注册到音色库`); onVoicesChanged?.()
     } catch (e: any) { setLog(`注册失败：${e.message}`) }
   }
+
+  const refPreviewUrl = refAudio.trim()
+    ? `${API}/refs/preview?path=${encodeURIComponent(refAudio.trim())}`
+    : ''
 
   return (
     <div className="page">
@@ -250,11 +285,58 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
                 ))}
               </select>
             </div>
-            <div><label>参考音频（必填）</label><input className="full" value={refAudio} onChange={(e) => setRefAudio(e.target.value)} placeholder="常态参考 wav 路径（建议 3–10 秒）" /></div>
-            <div><label>参考文本（必填）</label><input className="full" value={promptText} onChange={(e) => setPromptText(e.target.value)} placeholder="与参考音频逐字对应的文字" /></div>
             <div><label>耳语参考</label><input className="full" value={whisperRef} onChange={(e) => setWhisperRef(e.target.value)} /></div>
             <div><label>耳语参考文本</label><input className="full" value={whisperPrompt} onChange={(e) => setWhisperPrompt(e.target.value)} /></div>
           </div>
+
+          <div style={{ marginTop: 10 }}>
+            <label>参考音频（必填，建议 3–10 秒）</label>
+            <div className="row" style={{ margin: '4px 0' }}>
+              <input className="full" value={refAudio} onChange={(e) => setRefAudio(e.target.value)}
+                placeholder="本地 wav 路径，或点击右侧选择文件 / 从数据集选择" />
+              <button type="button" onClick={() => refFileRef.current?.click()}>选择文件</button>
+            </div>
+            <input ref={refFileRef} type="file" accept="audio/*" hidden
+              onChange={(e) => void uploadRef(e.target.files)} />
+            <div className="hint" style={{ margin: '2px 0 6px' }}>
+              也可以从当前数据集选一个已标注的切分片段，自动填入对应文本：
+            </div>
+            <select className="full"
+              value={refItems.find((it) => it.path === refAudio)?.path || ''}
+              onChange={(e) => {
+                const it = refItems.find((x) => x.path === e.target.value)
+                if (it) pickRef(it)
+              }}>
+              <option value="">{refItems.length ? '从当前数据集选择参考片段…' : '当前数据集没有带文字的可用片段'}</option>
+              {refItems.map((it) => (
+                <option key={it.path} value={it.path}>
+                  {it.text.slice(0, 40)} · {it.file}
+                </option>
+              ))}
+            </select>
+            {refAudio && (
+              <div style={{ marginTop: 8 }}>
+                <div className="hint" style={{ marginBottom: 2 }}>试听参考音频：</div>
+                <audio key={refAudio} controls src={refPreviewUrl} style={{ width: '100%' }} />
+              </div>
+            )}
+          </div>
+
+          <div style={{ marginTop: 10 }}>
+            <label>参考文本（可留空，v2 支持无参考文本模式）</label>
+            <input className="full" value={noPromptText ? '' : promptText} disabled={noPromptText}
+              onChange={(e) => setPromptText(e.target.value)}
+              placeholder="与参考音频逐字对应的文字；留空=无参考文本模式" />
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6, cursor: 'pointer' }}>
+              <input type="checkbox" checked={noPromptText}
+                onChange={(e) => {
+                  setNoPromptText(e.target.checked)
+                  if (e.target.checked) setPromptText('')
+                }} />
+              无参考文本模式（v2 可用；v3/v4 不支持）
+            </label>
+          </div>
+
           <div className="hint">
             模型按类型自动填入最新一个，可在下拉里切换；SoVITS 与 GPT 分别来自对应权重目录。
           </div>

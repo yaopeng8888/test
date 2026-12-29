@@ -8,3 +8,4 @@ backend/data/datasets/
 backend/data/projects/
 backend/data/logs/
 backend/data/train.log
+backend/data/refs/

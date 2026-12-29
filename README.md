@@ -83,8 +83,12 @@ cd C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits
 
 - 封装 `GPT_SoVITS/s1_train.py`（--config_file）与 `s2_train.py`（--config）
 - 后台进程运行，日志在 `backend/data/train.log`，页面轮询显示
-- 列出 GSV 权重目录里的 `.pth`/`.ckpt`，点击填入注册表单
-- 注册音色写入 `data/voices.json`，回到时间线即可选用
+- 注册音色：
+  - SoVITS 权重只列 `SoVITS_weights*/*.pth`，GPT 权重只列 `GPT_weights*/*.ckpt`，自动选中最新一个
+  - 参考音频可用「选择文件」上传，或从当前数据集的已标注切分片段中选择；选中片段会自动填入对应文本
+  - 参考音频可在注册前直接试听
+  - 参考文本可以留空（v2 的无参考文本模式；v3/v4 不支持）；参考音频仍必填
+- 注册音色写入 `data/voices.json`，回到时间线后在顶栏「音色」下拉选择即可
 
 **重要限制**：训练配置文件（`s1.yaml` / `s2.json`）目前需要在 GPT-SoVITS 官方 WebUI 里生成（1A 文本 → 1B 语义 → 修改 config）。本工具封装的是「启动训练 / 看日志 / 注册模型」，**不重写官方的数据格式化流程**。页面会显示实际执行的命令，可复制到云端执行。
 

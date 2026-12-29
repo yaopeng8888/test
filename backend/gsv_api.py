@@ -36,7 +36,14 @@ router = APIRouter(prefix="/api/gsv")
 CONFIG_FILE = DATA / "gsv_config.json"
 DATASETS_DIR = DATA / "datasets"
 TRAIN_LOG = DATA / "train.log"
+REF_DIR = DATA / "refs"
 DATASETS_DIR.mkdir(parents=True, exist_ok=True)
+REF_DIR.mkdir(parents=True, exist_ok=True)
+AUDIO_EXTS = (".wav", ".mp3", ".flac", ".ogg", ".m4a")
+AUDIO_MEDIA = {
+    ".wav": "audio/wav", ".mp3": "audio/mpeg", ".flac": "audio/flac",
+    ".ogg": "audio/ogg", ".m4a": "audio/mp4",
+}
 
 DEFAULT_CONFIG = {
     "root": "",
@@ -301,6 +308,41 @@ def set_config(req: GsvConfig):
     cfg = {"root": req.root.strip(), "python_exe": req.python_exe.strip(), "version": req.version}
     save_config(cfg)
     return get_config()
+
+
+# --------------------------------------------------------------------------- #
+# reference audio (voice registration / audition)
+# --------------------------------------------------------------------------- #
+@router.post("/refs/upload")
+async def upload_ref(file: UploadFile = File(...)):
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in AUDIO_EXTS:
+        raise HTTPException(400, "参考音频只支持 wav/mp3/flac/ogg/m4a")
+    dest = REF_DIR / f"{uuid.uuid4().hex[:12]}{suffix}"
+    with dest.open("wb") as w:
+        shutil.copyfileobj(file.file, w)
+    return {"name": Path(file.filename or dest.name).name, "path": str(dest)}
+
+
+@router.get("/refs/preview")
+def preview_ref(path: str):
+    """Serve an existing reference audio file for <audio> auditioning."""
+    p = Path(path)
+    if not p.is_absolute():
+        p = DATA / p
+    try:
+        p = p.resolve()
+    except Exception:
+        raise HTTPException(400, "非法参考音频路径")
+    if not p.is_file() or p.suffix.lower() not in AUDIO_EXTS:
+        raise HTTPException(404, "参考音频不存在或格式不支持")
+    allowed = [DATA.resolve(), WORKSPACE.resolve()]
+    cfg_root = Path(load_config().get("root") or "")
+    if cfg_root.is_dir():
+        allowed.append(cfg_root.resolve())
+    if not any(p.is_relative_to(r) for r in allowed):
+        raise HTTPException(403, "参考音频不在允许的目录内，请用「选择文件」上传")
+    return FileResponse(str(p), media_type=AUDIO_MEDIA.get(p.suffix.lower(), "application/octet-stream"))
 
 
 # --------------------------------------------------------------------------- #
@@ -1349,8 +1391,7 @@ def register_model(req: RegisterReq):
         raise HTTPException(400, "参考音频必填：GPT-SoVITS 推理需要参考音频")
     if not Path(req.ref_audio).is_file():
         raise HTTPException(400, f"参考音频不存在：{req.ref_audio}")
-    if not req.prompt_text.strip():
-        raise HTTPException(400, "参考文本必填：需要与参考音频对应的文字")
+    # prompt_text may be empty: GPT-SoVITS v2 supports "no reference text" mode.
     voices[name] = {
         "name": name,
         "sovits_path": req.sovits,
