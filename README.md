@@ -49,7 +49,7 @@ cd C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits
 
 ```
 ① 数据集（拖放 / 选择文件 / 选择文件夹 / 本机路径导入）
-② UVR5（选模型；可单模型逐步跑，也可一键推荐三步）
+② UVR5（选模型；可单模型逐步跑；一键三步含去回声，ASMR 慎用）
 ③ 切分（语音 / 非语言预设）
 ④ 降噪（可选）
 ⑤ ASR
@@ -67,7 +67,8 @@ cd C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits
 - UVR5 模型列表扫描 `tools/uvr5/uvr5_weights/`，与官方 WebUI 规则一致：
   `HP2_all_vocals`、`HP5_only_main_vocal`、`model_bs_roformer...`、`onnx_dereverb_By_FoxJoy`、
   `VR-DeEchoAggressive / Normal / DeReverb`
-- UVR5 单模型模式和“一键推荐三步”都会遵守勾选：勾选后只处理选中的文件；不勾选时一键三步才处理整个输入目录（单模型必须先勾选）
+- UVR5 单模型模式和“一键三步”都会遵守勾选：勾选后只处理选中的文件；不勾选时一键三步才处理整个输入目录（单模型必须先勾选）
+- **ASMR/3Dio 注意**：一键三步里的 `VR-DeEchoAggressive` 会削弱耳语、气口和弱音，可能造成大片空白；建议直接用 `raw/`，或只用单模型跑人声分离。`AudioPreDeEcho` 的人声/伴奏输出在官方实现里是反的，wrapper 已按实际人声归一化；如果旧的 `clean/` 是空白，通常是旧链误取了残差，重跑或从 `3_deecho/other/instrument_*.wav` 恢复
 - UVR5 单模型模式输入可选 `raw/` 或当前 `clean/`，可以按官方推荐逐步手动跑：
   人声分离 → 去混响 → 去延迟
 - 文本标注页逐句显示 `sliced/`（或 `denoised/`）片段，可试听、改字、标「非语言」或「排除」

@@ -229,11 +229,12 @@ export default function PrepView() {
     const selectedCount = uvrSelectedFiles.length
     const what = single
       ? `模型 ${uvrModel}（输入 ${uvrSource}/，已勾选 ${selectedCount} 个）`
-      : `一键推荐三步（输入 ${uvrSource}/，${selectedCount ? `仅已勾选的 ${selectedCount} 个` : '全部文件'}）`
+      : `一键三步（输入 ${uvrSource}/，${selectedCount ? `仅已勾选的 ${selectedCount} 个` : '全部文件'}；含去回声 Aggressive）`
     const impact = selectedCount
       ? `只处理已勾选的 ${selectedCount} 个文件，其他文件及其切分/ASR/标注不会清空。`
       : '会处理当前输入目录的全部文件，并清空下游切分/降噪/ASR/标注。'
-    if (!window.confirm(`${what}\n${impact}\n\n继续？`)) return
+    const chainWarning = single ? '' : '\n注意：一键三步里的 VR-DeEchoAggressive 会削弱耳语、气口和弱音；3Dio/ASMR 建议直接用 raw，或只用单模型跑人声分离。'
+    if (!window.confirm(`${what}\n${impact}${chainWarning}\n\n继续？`)) return
     await runJob(`/datasets/${encodeURIComponent(selected)}/uvr5`,
       { model: single ? uvrModel : '', source: uvrSource, files: uvrSelectedFiles }, `UVR5：${what}`)
   }
@@ -387,8 +388,8 @@ export default function PrepView() {
             </span>
           </div>
           <div className="hint">
-            与官方 UVR5 页面一致：先选模型，再选输入。推荐流程是「人声分离 → 去混响 → 去延迟」，
-            单模型模式可以逐步手动跑：raw → 人声 → 去混响 → 去延迟，每一步结果都可作为下一步输入。
+            与官方 UVR5 页面一致：先选模型，再选输入。单模型可以逐步手动跑：raw → 人声 → 去混响 → 去延迟，每一步结果都可作为下一步输入。
+            注意：一键三步包含 VR-DeEchoAggressive，它和 3Dio/ASMR 的耳语、气口、弱音不兼容，容易造成大片空白；ASMR 建议直接用 raw，或只用单模型跑人声分离。
             模型权重目录：<code>tools/uvr5/uvr5_weights/</code>。
           </div>
           <div className="hint">
