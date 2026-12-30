@@ -105,9 +105,15 @@ for p in paths:
     except Exception:
         work = p
     try:
-        # Official webui order (ins_root, vocal_root) works for every model class:
-        # AudioPreDeEcho swaps its parameter names internally.
-        pre._path_audio_(work, other_out, vocal_out, fmt, False)
+        # AudioPre's signature is (ins_root, vocal_root). AudioPreDeEcho is
+        # (vocal_root, ins_root) and its 3 VR DeEcho models intentionally swap
+        # vocal/instrument outputs (see the source comment "3个VR模型vocal和ins
+        # 是反的"). Passing (other_out, vocal_out) for DeEcho lands the
+        # residual in vocals/ and the real de-echoed voice in other/.
+        if "DeEcho" in model_name:
+            pre._path_audio_(work, vocal_out, other_out, fmt, False)
+        else:
+            pre._path_audio_(work, other_out, vocal_out, fmt, False)
         print("OK", os.path.basename(p), flush=True)
     except Exception as e:
         print("FAIL", os.path.basename(p), repr(e), flush=True)

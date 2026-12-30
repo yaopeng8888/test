@@ -159,6 +159,12 @@ $env:MPLCONFIGDIR="$PWD\.install\mpl"   # .install 已删，改成任意可写�
 
 `voice-studio/backend/data/voices.json` 已填参考音频。启动 Voice Studio 后端时设 `VOICE_STUDIO_ENGINE=gpt-sovits` 即可用真人声。
 
+## UVR5 通道/一键三步（2026-12-30 补）
+
+- `AudioPreDeEcho`（`VR-DeEchoAggressive` 等 3 个 VR 模型）的 vocal/instrument 输出语义与 `AudioPre` 相反，官方 `vr.py` 注释为“3个VR模型vocal和ins是反的”；旧的一键三步把 `3_deecho/vocals` 当最终人声，实际那里是残差，真正去回声后的人声在 `3_deecho/other/instrument_...`
+- `uvr5_pipeline.py` 的 step runner 已对 DeEcho 模型交换输出目录，单模型和一键三步都会把实际人声放到 `vocals/` 或 `final/`
+- 现有（12/30 之前跑的）`clean/` 若出现大片空白，是旧链误取残差；可按上述路径恢复，或重跑。3Dio/ASMR 不建议用 `VR-DeEchoAggressive`，建议直接用 raw，或只用单模型跑人声分离
+
 ## 目录说明
 
 ```
