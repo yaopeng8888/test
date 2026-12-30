@@ -1072,6 +1072,69 @@ def _audio_duration(path: Path) -> float:
         return 0.0
 
 
+def _guard_nonlang_overlap(base: Path) -> dict:
+    """Refuse to train if the same clip is both labeled and non-language."""
+    labels, nonlang, excluded = _label_maps(base)
+    overlap = sorted(set(labels) & (nonlang | excluded))
+    if overlap:
+        raise HTTPException(
+            400,
+            "label.list 与非语言/排除清单重叠：" + ", ".join(overlap[:12])
+            + "；请先在标注页修正分类，避免非语言素材进入训练",
+        )
+    return labels
+
+
+def _guard_feature_leak(base: Path, exp_dir: Path):
+    """Ensure 1A artifacts were generated only from current label.list.
+
+    A clip can be classified as non-language after 1A was already generated;
+    in that case the stale 2-name2text/6-name2semantic/5-wav32k would still
+    contain it. Refuse training until 1Aabc is rerun.
+    """
+    labels = _guard_nonlang_overlap(base)
+    allowed = set(labels)
+    bad = []
+    p2 = exp_dir / "2-name2text.txt"
+    if p2.exists():
+        for line in _lines(p2):
+            name = Path(line.split("\t", 1)[0]).name
+            if name not in allowed:
+                bad.append(("2-name2text", name))
+    p6 = exp_dir / "6-name2semantic.tsv"
+    if p6.exists():
+        lines = _lines(p6)
+        if lines and lines[0].startswith("item_name"):
+            lines = lines[1:]
+        for line in lines:
+            name = Path(line.split("\t", 1)[0]).name
+            if name not in allowed:
+                bad.append(("6-name2semantic", name))
+    wav_dir = exp_dir / "5-wav32k"
+    if wav_dir.is_dir():
+        for f in wav_dir.iterdir():
+            if f.is_file() and f.name not in allowed:
+                bad.append(("5-wav32k", f.name))
+    for dirname in ("3-bert", "4-cnhubert"):
+        d = exp_dir / dirname
+        if not d.is_dir():
+            continue
+        for f in d.iterdir():
+            if not f.is_file():
+                continue
+            base = f.name[:-3] if f.name.endswith(".pt") else f.name
+            if base not in allowed:
+                bad.append((dirname, base))
+    if bad:
+        shown = ", ".join(f"{kind}:{name}" for kind, name in bad[:12])
+        raise HTTPException(
+            400,
+            "1A 特征包含不在当前 label.list 中的素材（可能已标记为非语言或排除）："
+            + shown + "；请重新运行 1Aabc 后再训练",
+        )
+    return labels
+
+
 @router.get("/datasets/{name}/items")
 def list_items(name: str):
     """Per-clip view of a dataset for the sentence-by-sentence labeling UI."""
@@ -1433,6 +1496,7 @@ def train_prepare(req: PrepareReq):
     wav_dir = base / "sliced"
     if not label.exists() or not wavs_in(wav_dir):
         raise HTTPException(400, "数据集缺少 label.list 或 sliced 音频，请先完成切分和标注")
+    _guard_nonlang_overlap(base)
     stage = req.stage.lower().strip()
     if stage not in {"text", "ssl", "semantic", "all"}:
         raise HTTPException(400, "stage 只能是 text、ssl、semantic 或 all")
@@ -1532,6 +1596,7 @@ def train_start(req: TrainReq):
     missing = cfg_missing + artifact_missing
     if missing:
         raise HTTPException(400, f"缺少训练准备产物：{', '.join(missing)}。请先在本页运行官方 1A 格式化")
+    _guard_feature_leak(base, exp_dir)
 
     # Apply the 1B controls to the official configs before launching either
     # script. The files remain inspectable and can be rerun outside this UI.

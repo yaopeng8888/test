@@ -83,6 +83,7 @@ cd C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits
 - ASR 识别为空的片段自动记入 `nonlang.list`，不进 `label.list`
 - 重跑 UVR5 / 切分 / 降噪会清空对应的下游产物与标注（避免标注和音频错位）
 - 分批追加素材：切分页可勾选只切某些素材，保留其他素材的切片、ASR 和标注；ASR 默认“只识别未标注片段”，已有 label/nonlang/excluded 不会被覆盖，适合先做完一份素材再追加其余素材
+- 训练安全校验：非语言/排除素材不会写入 `label.list`；1A 前校验 label 与 nonlang/excluded 无重叠，1B 前校验 1A 特征（2-name2text、6-name2semantic、5-wav32k、3-bert、4-cnhubert）不包含 label.list 之外的素材，发现则拒绝启动。修改分类后必须重新跑 1Aabc
 - 逐句标注：每页 10 句、修改自动保存、跨页保存；合并音频会保留并拼接选中片段的文本，支持合并间隔；拆分/裁剪保留标注
 - 自定义分类：按“语言/非语言”大类维护类型，默认含常态/欣喜/平淡/沮丧与笑/呼气/啵啵/叹气，可新增类型并随标注保存到 `annotations.json`
 - 文本标注时间线：点击时间轴或用片段内点击定位刀口，点“✂ 切开”即可把当前片段一分为二；波形/音频只在选中或播放时加载，刷新不再一次性解码全部音频

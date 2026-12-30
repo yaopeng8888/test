@@ -213,7 +213,7 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
           <button className="primary" disabled={!!prepJob || !dataset} onClick={() => void prepare()}>
             {prepJob ? '格式化进行中…' : '运行官方 1A 准备'}
           </button>
-          <div className="hint">输入使用当前数据集的 label.list 和 sliced。完成一键三步后会生成官方训练所需的 2-name2text.txt、4-cnhubert、6-name2semantic.tsv、s1.yaml、s2.json。</div>
+          <div className="hint">输入使用当前数据集的 label.list 和 sliced；非语言/排除素材不在 label.list，不会进入训练。1A 前会校验 label 与 nonlang/excluded 无重叠，1B 前会校验 1A 特征未包含非语言/排除素材；若分类修改过，请重新跑 1Aabc。完成一键三步后会生成官方训练所需的 2-name2text.txt、4-cnhubert、6-name2semantic.tsv、s1.yaml、s2.json。</div>
           {prepLines.length > 0 && <pre className="log-box">{prepLines.join('\n')}</pre>}
         </div>
         <div className="card">
