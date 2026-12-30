@@ -86,6 +86,9 @@ export default function PrepView() {
   const [params, setParams] = useState<SliceParams>(SLICE_PRESETS.speech)
   const [asrSource, setAsrSource] = useState<'sliced' | 'denoised'>('sliced')
   const [asrLang, setAsrLang] = useState('zh')
+  const [asrOnlyNew, setAsrOnlyNew] = useState(true)
+  const [sliceFiles, setSliceFiles] = useState<string[]>([])
+  const [sliceSelectedFiles, setSliceSelectedFiles] = useState<string[]>([])
   const [uvrModels, setUvrModels] = useState<UvrModel[]>([])
   const [uvrModel, setUvrModel] = useState('')
   const [uvrSource, setUvrSource] = useState<'raw' | 'clean'>('raw')
@@ -127,6 +130,13 @@ export default function PrepView() {
       .then((r) => { setUvrFiles(r.files || []); setUvrSelectedFiles([]) })
       .catch((e: any) => setLog(e.message))
   }, [selected, uvrSource])
+
+  useEffect(() => {
+    if (!selected) { setSliceFiles([]); setSliceSelectedFiles([]); return }
+    req(`/datasets/${encodeURIComponent(selected)}/uvr5/files?source=${sliceSource}`)
+      .then((r) => { setSliceFiles(r.files || []); setSliceSelectedFiles([]) })
+      .catch((e: any) => setLog(e.message))
+  }, [selected, sliceSource])
 
   useEffect(() => {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight
@@ -241,8 +251,12 @@ export default function PrepView() {
 
   async function runSlice() {
     if (!selected) { setLog('请先选择数据集'); return }
-    if (!window.confirm('切分会清空现有的切分/降噪/ASR/标注。继续？')) return
-    await runJob(`/datasets/${encodeURIComponent(selected)}/slice`, { preset, source: sliceSource, ...params },
+    const selectedCount = sliceSelectedFiles.length
+    const impact = selectedCount
+      ? `只切分已勾选的 ${selectedCount} 个素材，保留其他素材的切片、ASR 和标注。`
+      : '未勾选时会清空现有切分/降噪/ASR/标注，然后全量重切。'
+    if (!window.confirm(`${impact}\n继续？`)) return
+    await runJob(`/datasets/${encodeURIComponent(selected)}/slice`, { preset, source: sliceSource, ...params, files: sliceSelectedFiles },
       `切分（${sliceSource}/${preset === 'nonlang' ? '非语言' : '语音'}预设）`)
   }
 
@@ -254,7 +268,12 @@ export default function PrepView() {
 
   async function runAsr() {
     if (!selected) { setLog('请先选择数据集'); return }
-    await runJob(`/datasets/${encodeURIComponent(selected)}/asr`, { source: asrSource, lang: asrLang },
+    const impact = asrOnlyNew
+      ? '只识别尚未出现在 label/nonlang/excluded 里的片段，已有文字与分类会保留。'
+      : '会覆盖全部 ASR 文本，并清除 excluded.list。'
+    if (!window.confirm(`${impact}\n继续？`)) return
+    await runJob(`/datasets/${encodeURIComponent(selected)}/asr`,
+      { source: asrSource, lang: asrLang, only_unlabeled: asrOnlyNew },
       `ASR（输入 ${asrSource}/，语言 ${asrLang}）`)
   }
 
@@ -438,6 +457,20 @@ export default function PrepView() {
             <label>原动态混合 alpha<input type="number" step="0.05" value={params.alpha} onChange={(e) => setParam('alpha', Number(e.target.value))} /></label>
           </div>
           <div className="row">
+            <button disabled={!sliceFiles.length} onClick={() => setSliceSelectedFiles(sliceFiles)}>全选素材</button>
+            <button disabled={!sliceSelectedFiles.length} onClick={() => setSliceSelectedFiles([])}>清空选择</button>
+            <span className="hint" style={{ margin: 0 }}>
+              已选 {sliceSelectedFiles.length} 个；只切所选并保留其他素材的标注；不选则全量重切
+            </span>
+          </div>
+          <div className="row" style={{ flexWrap: 'wrap', maxHeight: 140, overflowY: 'auto' }}>
+            {sliceFiles.map((file) => <label key={file} style={{ minWidth: '45%' }}>
+              <input type="checkbox" checked={sliceSelectedFiles.includes(file)}
+                onChange={(e) => setSliceSelectedFiles((prev) => e.target.checked ? [...prev, file] : prev.filter((x) => x !== file))} /> {file}
+            </label>)}
+            {!sliceFiles.length && <span className="hint">当前输入目录没有音频</span>}
+          </div>
+          <div className="row">
             <button className="primary" style={{ width: 'auto', marginTop: 0 }} disabled={busy || !selected}
               onClick={() => void runSlice()}>开始切分</button>
             <span className="hint" style={{ margin: 0 }}>输入：{sliceSource}/</span>
@@ -496,11 +529,16 @@ export default function PrepView() {
               <option value="ko">韩语 ko</option>
               <option value="auto">自动 auto</option>
             </select>
+            <label className="hint" style={{ margin: 0, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <input type="checkbox" checked={asrOnlyNew} onChange={(e) => setAsrOnlyNew(e.target.checked)} />
+              只识别未标注片段（保留已有标注）
+            </label>
             <button className="primary" style={{ width: 'auto', marginTop: 0 }} disabled={busy || !selected}
               onClick={() => void runAsr()}>开始 ASR</button>
           </div>
           <div className="hint">
             识别为空的片段会自动记入 <code>nonlang.list</code>，不写进 <code>label.list</code>。
+            勾选“只识别未标注片段”时，已有 label/nonlang/excluded 会保留，只处理新切片；取消勾选会覆盖全部 ASR 文本并清除 excluded。
             首次运行会加载 Fun-ASR-Nano 模型（已下载）。
           </div>
           <pre className="log-box tall" ref={logRef}>{log}</pre>

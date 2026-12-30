@@ -662,6 +662,7 @@ SLICE_PRESETS = {
 class SliceReq(BaseModel):
     preset: str = "speech"
     source: str = "raw"
+    files: list[str] = []
     threshold: int | None = None
     min_length: int | None = None
     min_interval: int | None = None
@@ -699,15 +700,33 @@ def slice_dataset(name: str, req: SliceReq):
     src = base / req.source
     sliced = base / "sliced"
     inp_files = wavs_in(src)
+    if req.files:
+        allowed = {p.name: p for p in inp_files}
+        if any(Path(x).name != x or x not in allowed for x in req.files):
+            raise HTTPException(400, "files 含有不属于输入目录的文件")
+        inp_files = [allowed[x] for x in req.files]
     if not inp_files:
         raise HTTPException(400, "没有可用素材（先上传，或先跑 UVR5 得到 clean 人声）")
 
     p = resolve_slice_params(req)
 
     def worker(log):
-        # a fresh slice pass invalidates everything derived from the old clips
-        clear_downstream(base)
-        sliced.mkdir(parents=True, exist_ok=True)
+        # A selected-file slice pass must preserve all other materials. Remove
+        # only the old slices derived from the selected source files.
+        if req.files:
+            prefixes = tuple(f"{Path(x).name}_" for x in req.files)
+            old_slices = {p.name for p in wavs_in(sliced) if p.name.startswith(prefixes)}
+            for slice_name in old_slices:
+                (sliced / slice_name).unlink(missing_ok=True)
+            if old_slices:
+                _remove_clip_refs(base, old_slices)
+                _remove_annotations(base, old_slices)
+            sliced.mkdir(parents=True, exist_ok=True)
+            log(f"只切分已勾选的 {len(req.files)} 个素材，保留其他切片、ASR 与标注")
+        else:
+            # a fresh full slice pass invalidates everything derived from old clips
+            clear_downstream(base)
+            sliced.mkdir(parents=True, exist_ok=True)
         log(f"输入：{rel_path(src)} -> 输出：{rel_path(sliced)}")
 
         for f in inp_files:
@@ -794,6 +813,7 @@ class AsrReq(BaseModel):
     size: str = "large-v3"
     lang: str = "zh"
     precision: str = "float16"
+    only_unlabeled: bool = False
 
 
 @router.post("/datasets/{name}/asr")
@@ -806,57 +826,103 @@ def asr_dataset(name: str, req: AsrReq):
         raise HTTPException(400, "source 只能是 sliced 或 denoised")
     inp_dir = base / req.source
     asr_dir = base / "asr"
-    if not wavs_in(inp_dir):
+    inp_files = wavs_in(inp_dir)
+    if not inp_files:
         raise HTTPException(400, f"{req.source}/ 没有音频，请先切分或降噪")
 
-    cmd = [
-        py_exe(cfg), "-s", str(script_path(cfg, "asr")),
-        "-i", str(inp_dir), "-o", str(asr_dir),
-        "-s", req.size, "-l", req.lang, "-p", req.precision,
-    ]
+    if req.only_unlabeled:
+        labels, nonlang, excluded = _label_maps(base)
+        existing = set(labels) | nonlang | excluded
+        new_inputs = [p for p in inp_files if p.name not in existing]
+        if not new_inputs:
+            raise HTTPException(400, "没有未标注片段")
+    else:
+        new_inputs = inp_files
 
     def worker(log):
-        if asr_dir.exists():
-            shutil.rmtree(asr_dir)
-        asr_dir.mkdir(parents=True, exist_ok=True)
-        log(f"输入：{rel_path(inp_dir)} -> 输出：{rel_path(asr_dir)}")
-        code, out_text = run_stream(cmd, cfg["root"], sub_env(cfg), log)
-        if code != 0:
-            raise RuntimeError(f"ASR 失败：{out_text[-600:]}")
+        temp_dir = None
+        run_inp = inp_dir
+        path_map = {}
+        try:
+            if req.only_unlabeled:
+                temp_dir = Path(tempfile.mkdtemp(prefix="asr_selected_", dir=str(base)))
+                for p in new_inputs:
+                    shutil.copy2(p, temp_dir / p.name)
+                    path_map[p.name] = p
+                run_inp = temp_dir
+            if asr_dir.exists():
+                shutil.rmtree(asr_dir)
+            asr_dir.mkdir(parents=True, exist_ok=True)
+            cmd = [
+                py_exe(cfg), "-s", str(script_path(cfg, "asr")),
+                "-i", str(run_inp), "-o", str(asr_dir),
+                "-s", req.size, "-l", req.lang, "-p", req.precision,
+            ]
+            log(f"输入：{rel_path(run_inp)} -> 输出：{rel_path(asr_dir)}")
+            code, out_text = run_stream(cmd, cfg["root"], sub_env(cfg), log)
+            if code != 0:
+                raise RuntimeError(f"ASR 失败：{out_text[-600:]}")
 
-        # official ASR writes <basename>.list into asr_dir
-        lists = sorted(asr_dir.glob("*.list"))
-        if not lists:
-            raise RuntimeError(f"ASR 未生成 .list 标注文件：{out_text[-600:]}")
-        lines = []
-        for lp in lists:
-            lines += [x for x in lp.read_text(encoding="utf-8", errors="ignore").splitlines() if x.strip()]
+            # official ASR writes <basename>.list into asr_dir
+            lists = sorted(asr_dir.glob("*.list"))
+            if not lists:
+                raise RuntimeError(f"ASR 未生成 .list 标注文件：{out_text[-600:]}")
+            lines = []
+            for lp in lists:
+                lines += [x for x in lp.read_text(encoding="utf-8", errors="ignore").splitlines() if x.strip()]
 
-        # empty transcript = non-language candidate; keep it out of label.list
-        labeled, nonlang = [], []
-        for line in lines:
-            parts = line.split("|", 3)
-            text = parts[3].strip() if len(parts) == 4 else ""
-            if text:
-                labeled.append("|".join(parts))
+            if req.only_unlabeled:
+                mapped = []
+                for line in lines:
+                    parts = line.split("|", 3)
+                    if len(parts) == 4:
+                        original = path_map.get(Path(parts[0]).name)
+                        if original:
+                            parts[0] = str(original)
+                            line = "|".join(parts)
+                    mapped.append(line)
+                lines = mapped
+
+            # empty transcript = non-language candidate; keep it out of label.list
+            labeled, nonlang = [], []
+            for line in lines:
+                parts = line.split("|", 3)
+                text = parts[3].strip() if len(parts) == 4 else ""
+                if text:
+                    labeled.append("|".join(parts))
+                else:
+                    nonlang.append(parts[0])
+
+            if req.only_unlabeled:
+                old_label_lines = _lines(base / "label.list")
+                old_nonlang_lines = _lines(base / "nonlang.list")
+                old_excluded_lines = _lines(base / "excluded.list")
+                existing = {Path(x.split("|", 1)[0]).name for x in old_label_lines}
+                existing |= {Path(x).name for x in old_nonlang_lines}
+                existing |= {Path(x).name for x in old_excluded_lines}
+                labeled = old_label_lines + [x for x in labeled if Path(x.split("|", 1)[0]).name not in existing]
+                nonlang = old_nonlang_lines + [x for x in nonlang if Path(x).name not in existing]
             else:
-                nonlang.append(parts[0])
+                excluded_file = base / "excluded.list"
+                if excluded_file.exists():
+                    excluded_file.unlink()
 
-        merged = base / "label.list"
-        merged.write_text("\n".join(labeled) + ("\n" if labeled else ""), encoding="utf-8")
-        nonlang_file = base / "nonlang.list"
-        nonlang_file.write_text("\n".join(nonlang) + ("\n" if nonlang else ""), encoding="utf-8")
-        excluded_file = base / "excluded.list"
-        if excluded_file.exists():
-            excluded_file.unlink()
-        (base / "asr_meta.json").write_text(json.dumps({
-            "source": req.source, "backend": "official funasr_asr.py",
-            "lang": req.lang, "label_lines": len(labeled), "nonlang_lines": len(nonlang),
-        }, ensure_ascii=False, indent=2), encoding="utf-8")
+            merged = base / "label.list"
+            merged.write_text("\n".join(labeled) + ("\n" if labeled else ""), encoding="utf-8")
+            nonlang_file = base / "nonlang.list"
+            nonlang_file.write_text("\n".join(nonlang) + ("\n" if nonlang else ""), encoding="utf-8")
+            (base / "asr_meta.json").write_text(json.dumps({
+                "source": req.source, "backend": "official funasr_asr.py",
+                "lang": req.lang, "label_lines": len(labeled), "nonlang_lines": len(nonlang),
+                "only_unlabeled": req.only_unlabeled,
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        log(f"ASR 完成：{len(labeled)} 行文字标注，{len(nonlang)} 条空文本记入 nonlang.list")
-        return {"name": name, "source": req.source, "label": str(merged),
-                "lines": len(labeled), "nonlang": len(nonlang)}
+            log(f"ASR 完成：{len(labeled)} 行文字标注，{len(nonlang)} 条空文本记入 nonlang.list")
+            return {"name": name, "source": req.source, "label": str(merged),
+                    "lines": len(labeled), "nonlang": len(nonlang)}
+        finally:
+            if temp_dir and temp_dir.exists():
+                shutil.rmtree(temp_dir, ignore_errors=True)
 
     return start_job("asr", name, worker)
 
