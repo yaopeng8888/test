@@ -710,16 +710,19 @@ def slice_dataset(name: str, req: SliceReq):
         sliced.mkdir(parents=True, exist_ok=True)
         log(f"输入：{rel_path(src)} -> 输出：{rel_path(sliced)}")
 
-        for i, f in enumerate(inp_files):
+        for f in inp_files:
             # official positional args:
             # inp opt threshold min_length min_interval hop_size max_sil_kept
             # _max alpha i_part all_part
+            # Each file is passed alone, so this invocation must always use
+            # part index 0. Passing the enumerate index here made run_slice.py
+            # slice only the first file (inputs[1::1] is empty).
             cmd = [
                 py_exe(cfg), "-s", str(script_path(cfg, "slice")),
                 str(f), str(sliced),
                 str(p["threshold"]), str(p["min_length"]), str(p["min_interval"]),
                 str(p["hop_size"]), str(p["max_sil_kept"]), str(p["max_amp"]),
-                str(p["alpha"]), str(i), "1",
+                str(p["alpha"]), "0", "1",
             ]
             code, out_text = run_stream(cmd, cfg["root"], sub_env(cfg), log)
             if code != 0:
