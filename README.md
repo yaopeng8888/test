@@ -95,8 +95,13 @@ cd C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits
 
 ## 模型训练
 
-- 封装 `GPT_SoVITS/s1_train.py`（--config_file）与 `s2_train.py`（--config）
-- 后台进程运行，日志在 `backend/data/train.log`，页面轮询显示
+- **1Aabc 一键三步**：官方训练集准备，不是模型训练
+  - 1Aa：`GPT_SoVITS/prepare_datasets/1-get-text.py` → 文本音素、BERT 特征
+  - 1Ab：`2-get-hubert-wav32k.py` → 32k WAV、HuBERT/SSL 特征
+  - 1Ac：`3-get-semantic.py` → 语义 token
+  - 生成 `2-name2text.txt`、`3-bert/`、`4-cnhubert/`、`5-wav32k/`、`6-name2semantic.tsv`，并写出 `s1.yaml`/`s2.json`
+- **1B 训练**：封装官方 `GPT_SoVITS/s1_train.py`（GPT，1Bb）与 `s2_train.py`（SoVITS，1Ba）；页面可选“全部 / 仅 GPT / 仅 SoVITS”
+- 默认“全部”按 GPT → SoVITS 顺序运行；后台进程运行，日志在 `backend/data/train.log`，页面轮询显示
 - 注册音色：
   - 可从「编辑已有音色」下拉载入现有配置，修改后同名保存会覆盖
   - SoVITS 权重只列 `SoVITS_weights*/*.pth`，GPT 权重只列 `GPT_weights*/*.ckpt`，自动选中最新一个
@@ -105,7 +110,7 @@ cd C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits
   - 参考文本可以留空（v2 的无参考文本模式；v3/v4 不支持）；参考音频仍必填
 - 注册音色写入 `data/voices.json`，回到时间线后在顶栏「音色」下拉选择即可
 
-**重要限制**：训练配置文件（`s1.yaml` / `s2.json`）目前需要在 GPT-SoVITS 官方 WebUI 里生成（1A 文本 → 1B 语义 → 修改 config）。本工具封装的是「启动训练 / 看日志 / 注册模型」，**不重写官方的数据格式化流程**。页面会显示实际执行的命令，可复制到云端执行。
+**训练前置依赖**：1A 的文本/BERT、HuBERT、语义 token 准备和 s1/s2 训练都调用官方脚本；1A 生成的配置和特征保存在 GPT-SoVITS `logs/<数据集>`。本工具不重写模型算法，页面会显示实际执行的命令，可复制到云端执行。
 
 版本选择：v2 / v2Pro / v3（v3/v4 走 `s2_train_v3_lora.py`）。
 

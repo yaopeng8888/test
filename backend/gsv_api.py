@@ -1559,7 +1559,7 @@ class TrainReq(BaseModel):
     batch_size: int = 1
     save_every_epoch: int = 4
     gpu: str = "0"
-    from_stage: str = "all"  # all or s2, useful after a completed s1 run
+    from_stage: str = "all"  # all, s1 (GPT) or s2 (SoVITS)
 
 
 def append_log(line: str):
@@ -1586,6 +1586,8 @@ def train_start(req: TrainReq):
     require_gsv(cfg, "s1", "s2")
     name = safe_name(req.dataset)
     base = dset(name)
+    if req.from_stage not in ("all", "s1", "s2"):
+        raise HTTPException(400, "from_stage 只能是 all、s1 或 s2")
     if not (base / "label.list").exists():
         raise HTTPException(400, "数据集还没有标注，请先完成打标")
     cfg_missing = [p.name for p in (base / "s1.yaml", base / "s2.json") if not p.exists()]
@@ -1629,11 +1631,11 @@ def train_start(req: TrainReq):
             d.mkdir(parents=True, exist_ok=True)
 
     s1, s2 = build_train_commands(cfg, req, base)
+    commands = [s1] if req.from_stage == "s1" else ([s2] if req.from_stage == "s2" else [s1, s2])
 
     def runner():
-        train_state.update({"running": True, "start": time.time(), "returncode": None, "cmd": s1})
+        train_state.update({"running": True, "start": time.time(), "returncode": None, "cmd": commands[0]})
         append_log(f"=== train start {time.strftime('%H:%M:%S')} ===")
-        commands = [s1, s2] if req.from_stage != "s2" else [s2]
         for idx, cmd in enumerate(commands, 1):
             append_log(f"--- step {idx}: {cmd}")
             train_state["cmd"] = cmd
@@ -1664,7 +1666,7 @@ def train_start(req: TrainReq):
     if train_state["running"]:
         raise HTTPException(409, "已有训练任务在运行")
     threading.Thread(target=runner, daemon=True).start()
-    return {"started": True, "steps": [s1, s2]}
+    return {"started": True, "steps": commands}
 
 
 @router.get("/train/status")

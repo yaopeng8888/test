@@ -36,6 +36,7 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
   const [prepLines, setPrepLines] = useState<string[]>([])
   const [s1Epochs, setS1Epochs] = useState(20)
   const [s2Epochs, setS2Epochs] = useState(8)
+  const [trainStage, setTrainStage] = useState('all')
   const [batchSize, setBatchSize] = useState(1)
   const [saveEvery, setSaveEvery] = useState(4)
 
@@ -99,7 +100,7 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
     try {
       const r = await req('/train/start', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dataset, version, s1_epochs: s1Epochs, s2_epochs: s2Epochs, batch_size: batchSize, save_every_epoch: saveEvery, gpu: prepGpu }),
+        body: JSON.stringify({ dataset, version, s1_epochs: s1Epochs, s2_epochs: s2Epochs, batch_size: batchSize, save_every_epoch: saveEvery, gpu: prepGpu, from_stage: trainStage }),
       })
       setCmds(r.steps || [])
       setLog('训练已启动（后台）；如尚未完成 1A 格式化，请先运行上方官方 1A 准备。')
@@ -213,7 +214,7 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
           <button className="primary" disabled={!!prepJob || !dataset} onClick={() => void prepare()}>
             {prepJob ? '格式化进行中…' : '运行官方 1A 准备'}
           </button>
-          <div className="hint">输入使用当前数据集的 label.list 和 sliced；非语言/排除素材不在 label.list，不会进入训练。1A 前会校验 label 与 nonlang/excluded 无重叠，1B 前会校验 1A 特征未包含非语言/排除素材；若分类修改过，请重新跑 1Aabc。完成一键三步后会生成官方训练所需的 2-name2text.txt、4-cnhubert、6-name2semantic.tsv、s1.yaml、s2.json。</div>
+          <div className="hint">1Aabc 只做训练集准备，不产出 SoVITS/GPT 模型。输入使用当前数据集的 label.list 和 sliced；非语言/排除素材不在 label.list，不会进入训练。1A 前会校验 label 与 nonlang/excluded 无重叠，1B 前会校验 1A 特征未包含非语言/排除素材；若分类修改过，请重新跑 1Aabc。完成一键三步后会生成官方训练所需的 2-name2text.txt、4-cnhubert、6-name2semantic.tsv、s1.yaml、s2.json。</div>
           {prepLines.length > 0 && <pre className="log-box">{prepLines.join('\n')}</pre>}
         </div>
         <div className="card">
@@ -228,6 +229,12 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
             <option value="v2Pro">v2Pro</option>
             <option value="v3">v3 / v4（LoRA）</option>
           </select>
+          <label>训练阶段</label>
+          <select className="full" value={trainStage} onChange={(e) => setTrainStage(e.target.value)}>
+            <option value="all">全部（GPT → SoVITS）</option>
+            <option value="s1">仅 GPT 训练（1Bb，s1_train.py）</option>
+            <option value="s2">仅 SoVITS 训练（1Ba，s2_train.py）</option>
+          </select>
           <div className="form-grid compact">
             <div><label>GPT 训练轮数（1Bb）</label><input className="full" type="number" min="1" value={s1Epochs} onChange={(e) => setS1Epochs(Number(e.target.value))} /></div>
             <div><label>SoVITS 训练轮数（1Ba）</label><input className="full" type="number" min="1" value={s2Epochs} onChange={(e) => setS2Epochs(Number(e.target.value))} /></div>
@@ -235,9 +242,12 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
             <div><label>保存间隔（epoch）</label><input className="full" type="number" min="1" value={saveEvery} onChange={(e) => setSaveEvery(Number(e.target.value))} /></div>
           </div>
           <button className="primary" disabled={busy || status?.running} onClick={() => void start()}>
-            {status?.running ? '训练进行中…' : '启动训练'}
+            {status?.running ? '训练进行中…' : '启动所选训练'}
           </button>
-          <div className="hint">先运行上方官方 1A 格式化，完成后本页按这里的 1Ba/1Bb 参数启动 SoVITS 与 GPT 两阶段训练。配置会写回数据集目录，便于复盘。</div>
+          <div className="hint">
+            1Aabc 只是训练集特征准备（文本/BERT、HuBERT、语义 token），不产出模型；1Ba 是 SoVITS 训练，1Bb 是 GPT 训练。
+            这里可按阶段只跑其中一个，默认“全部”按 GPT → SoVITS 顺序执行；配置会写回数据集目录，便于复盘。
+          </div>
           {cmds.length > 0 && (
             <div className="cmd-box">
               <div className="card-title">执行的命令</div>
