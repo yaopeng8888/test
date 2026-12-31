@@ -1673,6 +1673,10 @@ def train_start(req: TrainReq):
 def train_status():
     return {
         **train_state,
+        "prep_running": any(
+            job.get("kind") == "train_prepare" and job.get("status") == "running"
+            for job in JOBS.values()
+        ),
         "log_size": TRAIN_LOG.stat().st_size if TRAIN_LOG.exists() else 0,
     }
 

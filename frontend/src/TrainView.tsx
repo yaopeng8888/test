@@ -6,7 +6,7 @@ type Model = {
   folder: string
   mtime?: number
 }
-type Status = { running: boolean; pid: number | null; cmd: string; returncode: number | null; log_size: number }
+type Status = { running: boolean; pid: number | null; cmd: string; returncode: number | null; log_size: number; prep_running?: boolean }
 type PrepJob = { job_id: string }
 type RefItem = { file: string; path: string; rel: string; text: string; status: string }
 
@@ -241,12 +241,13 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
             <div><label>每卡 batch_size</label><input className="full" type="number" min="1" value={batchSize} onChange={(e) => setBatchSize(Number(e.target.value))} /></div>
             <div><label>保存间隔（epoch）</label><input className="full" type="number" min="1" value={saveEvery} onChange={(e) => setSaveEvery(Number(e.target.value))} /></div>
           </div>
-          <button className="primary" disabled={busy || status?.running} onClick={() => void start()}>
-            {status?.running ? '训练进行中…' : '启动所选训练'}
+          <button className="primary" disabled={busy || status?.running || !!prepJob || status?.prep_running}
+            onClick={() => void start()}>
+            {status?.running ? '训练进行中…' : (prepJob || status?.prep_running) ? '1A 准备中…' : '启动所选训练'}
           </button>
           <div className="hint">
             1Aabc 只是训练集特征准备（文本/BERT、HuBERT、语义 token），不产出模型；1Ba 是 SoVITS 训练，1Bb 是 GPT 训练。
-            这里可按阶段只跑其中一个，默认“全部”按 GPT → SoVITS 顺序执行；配置会写回数据集目录，便于复盘。
+            这里可按阶段只跑其中一个，默认“全部”按 GPT → SoVITS 顺序执行；1A 运行期间训练按钮会禁用，避免提前点击。配置会写回数据集目录，便于复盘。
           </div>
           {cmds.length > 0 && (
             <div className="cmd-box">
