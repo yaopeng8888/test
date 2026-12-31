@@ -13,6 +13,7 @@ Reference: RVC-Boss/GPT-SoVITS webui.py (commands above copied from it).
 """
 import asyncio
 import json
+from collections import deque
 import os
 import re
 import shutil
@@ -1646,8 +1647,10 @@ def train_start(req: TrainReq):
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True, encoding="utf-8", errors="replace")
                 train_state["pid"] = p.pid
+                tail = deque(maxlen=30)
                 for line in p.stdout:
                     line = line.rstrip()
+                    tail.append(line)
                     # Keep the web UI log compact during long training runs.
                     if ("ERROR" in line or "Traceback" in line or "failed" in line.lower()
                             or "Saving model" in line or "start training" in line
@@ -1657,6 +1660,9 @@ def train_start(req: TrainReq):
                 train_state["returncode"] = p.returncode
                 if p.returncode != 0:
                     append_log(f"!!! step {idx} failed, code={p.returncode}")
+                    append_log("--- last output ---")
+                    for line in tail:
+                        append_log(line)
                     break
             except Exception as e:
                 append_log(f"!!! exception: {e}")

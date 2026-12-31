@@ -245,6 +245,7 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
             onClick={() => void start()}>
             {status?.running ? '训练进行中…' : (prepJob || status?.prep_running) ? '1A 准备中…' : '启动所选训练'}
           </button>
+          {log && <div className="hint" style={{ whiteSpace: 'pre-wrap' }}>{log}</div>}
           <div className="hint">
             1Aabc 只是训练集特征准备（文本/BERT、HuBERT、语义 token），不产出模型；1Ba 是 SoVITS 训练，1Bb 是 GPT 训练。
             这里可按阶段只跑其中一个，默认“全部”按 GPT → SoVITS 顺序执行；1A 运行期间训练按钮会禁用，避免提前点击。配置会写回数据集目录，便于复盘。
