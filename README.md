@@ -101,6 +101,8 @@ cd C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits
   - 1Ac：`3-get-semantic.py` → 语义 token
   - 生成 `2-name2text.txt`、`3-bert/`、`4-cnhubert/`、`5-wav32k/`、`6-name2semantic.tsv`，并写出 `s1.yaml`/`s2.json`
 - **1B 训练**：封装官方 `GPT_SoVITS/s1_train.py`（GPT，1Bb）与 `s2_train.py`（SoVITS，1Ba）；页面可选“全部 / 仅 GPT / 仅 SoVITS”
+  - `s1.yaml` 必须带官方 `pretrained_s1`（GPT 底模），否则 GPT 会从随机权重训练，结果会输出短促噪声/静音；1Aabc 会写入，train/start 也会检查补全并清理旧断点
+  - `s2.json` 必须带 `pretrained_s2G/s2D`（SoVITS 底模）；当前流程已设置
 - 默认“全部”按 GPT → SoVITS 顺序运行；后台进程运行，日志在 `backend/data/train.log`，页面轮询显示
 - 不安装 TensorBoard：s1 的 Lightning 在缺失时会跳过日志，s2 使用内置 no-op fallback；不要再放 `runtime_shims/tensorboard`，否则 Lightning 会误以为已安装并在 `tensorboard.compat` 处崩溃
 - 注册音色：

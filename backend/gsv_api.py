@@ -1437,6 +1437,29 @@ def _default_pretrained(root: Path, version: str) -> tuple[str, str]:
     return _model_path(root, sovits), _model_path(root, "GPT_SoVITS/pretrained_models/chinese-roberta-wwm-ext-large")
 
 
+def _default_pretrained_gpt(root: Path, version: str) -> str:
+    """Official pretrained GPT/Text2Semantic checkpoint for fine-tuning.
+
+    The official WebUI always writes this as ``pretrained_s1`` into s1.yaml.
+    Without it, s1_train.py initializes the 77M GPT decoder from random weights
+    and 20 epochs on a small dataset cannot produce usable speech.
+    """
+    rel = {
+        "v1": "GPT_SoVITS/pretrained_models/s1bert25hz-2kh-longer-epoch=68e-step=50232.ckpt",
+        "v2": "GPT_SoVITS/pretrained_models/gsv-v2final-pretrained/s1bert25hz-5kh-longer-epoch=12-step=369668.ckpt",
+        "v3": "GPT_SoVITS/pretrained_models/s1v3.ckpt",
+        "v4": "GPT_SoVITS/pretrained_models/s1v3.ckpt",
+        "v5dev": "GPT_SoVITS/pretrained_models/s1v3.ckpt",
+        "v5turbo": "GPT_SoVITS/pretrained_models/s1v3.ckpt",
+        "v2Pro": "GPT_SoVITS/pretrained_models/s1v3.ckpt",
+        "v2ProPlus": "GPT_SoVITS/pretrained_models/s1v3.ckpt",
+    }.get(version, "GPT_SoVITS/pretrained_models/gsv-v2final-pretrained/s1bert25hz-5kh-longer-epoch=12-step=369668.ckpt")
+    path = _model_path(root, rel)
+    if not Path(path).is_file():
+        path = _model_path(root, "GPT_SoVITS/pretrained_models/gsv-v2final-pretrained/s1bert25hz-5kh-longer-epoch=12-step=369668.ckpt")
+    return path
+
+
 def _merge_parts(out_dir: Path, stem: str, suffix: str, parts: int) -> Path:
     merged = out_dir / f"{stem}{suffix}"
     rows: list[str] = []
@@ -1457,6 +1480,7 @@ def _write_train_configs(root: Path, base: Path, exp_dir: Path, version: str, ep
     if not s1_template.exists() or not s2_template.exists():
         raise RuntimeError("GPT-SoVITS 官方训练模板缺失")
     s1 = yaml.safe_load(s1_template.read_text(encoding="utf-8"))
+    s1["pretrained_s1"] = _default_pretrained_gpt(root, version)
     s1["train"].update({"epochs": epochs_s1, "batch_size": 1, "if_save_latest": True,
                          "if_save_every_weights": True, "save_every_n_epoch": 4,
                          "half_weights_save_dir": str(root / ("GPT_weights_v2" if version != "v1" else "GPT_weights")),
@@ -1604,6 +1628,17 @@ def train_start(req: TrainReq):
     # Apply the 1B controls to the official configs before launching either
     # script. The files remain inspectable and can be rerun outside this UI.
     s1_data = yaml.safe_load((base / "s1.yaml").read_text(encoding="utf-8"))
+    gpt_pretrained = s1_data.get("pretrained_s1") or ""
+    if not gpt_pretrained or not Path(gpt_pretrained).is_file():
+        s1_data["pretrained_s1"] = _default_pretrained_gpt(Path(cfg["root"]), req.version)
+        # Old checkpoints may come from a run that initialized GPT from scratch
+        # (a missing pretrained_s1 bug). Do not resume that broken run.
+        stale_ckpt = exp_dir / f"logs_s1_{req.version}" / "ckpt"
+        if stale_ckpt.is_dir():
+            shutil.rmtree(stale_ckpt, ignore_errors=True)
+        append_log("s1.yaml 缺少有效 pretrained_s1，已补全官方 GPT 底模并清除旧 s1 断点")
+    if not Path(s1_data["pretrained_s1"]).is_file():
+        raise HTTPException(400, f"GPT 预训练权重不存在：{s1_data['pretrained_s1']}")
     s1_data.setdefault("train", {}).update({
         "epochs": max(1, req.s1_epochs), "batch_size": max(1, req.batch_size),
         "save_every_n_epoch": max(1, req.save_every_epoch),
