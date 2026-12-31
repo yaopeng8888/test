@@ -1656,6 +1656,7 @@ def train_start(req: TrainReq):
                             or "Saving model" in line or "start training" in line
                             or "Epoch" in line or "100%" in line):
                         append_log(line)
+                        print(f"[train] {line}", flush=True)
                 p.wait()
                 train_state["returncode"] = p.returncode
                 if p.returncode != 0:

@@ -88,11 +88,23 @@ export default function TrainView({ onVoicesChanged }: { onVoicesChanged?: () =>
   }, [dataset])
 
   useEffect(() => { void refresh() }, [refresh])
+
+  const pollTraining = useCallback(async () => {
+    try {
+      const [st, lg] = await Promise.all([
+        req('/train/status'),
+        req('/train/log?tail=150'),
+      ])
+      setStatus(st); setLines(lg.lines || [])
+      if (!st.running) void refresh()
+    } catch (e: any) { setLog(e.message) }
+  }, [refresh])
+
   useEffect(() => {
     if (!status?.running) return
-    const t = setInterval(() => void refresh(), 3000)
+    const t = setInterval(() => void pollTraining(), 3000)
     return () => clearInterval(t)
-  }, [status?.running, refresh])
+  }, [status?.running, pollTraining])
 
   async function start() {
     if (!dataset) { setLog('请先选择已标注的数据集'); return }
