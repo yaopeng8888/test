@@ -102,6 +102,7 @@ cd C:\Users\YOGA7P\Desktop\yp\dsh_work\projects\gpt-sovits
   - 生成 `2-name2text.txt`、`3-bert/`、`4-cnhubert/`、`5-wav32k/`、`6-name2semantic.tsv`，并写出 `s1.yaml`/`s2.json`
 - **1B 训练**：封装官方 `GPT_SoVITS/s1_train.py`（GPT，1Bb）与 `s2_train.py`（SoVITS，1Ba）；页面可选“全部 / 仅 GPT / 仅 SoVITS”
 - 默认“全部”按 GPT → SoVITS 顺序运行；后台进程运行，日志在 `backend/data/train.log`，页面轮询显示
+- 不安装 TensorBoard：s1 的 Lightning 在缺失时会跳过日志，s2 使用内置 no-op fallback；不要再放 `runtime_shims/tensorboard`，否则 Lightning 会误以为已安装并在 `tensorboard.compat` 处崩溃
 - 注册音色：
   - 可从「编辑已有音色」下拉载入现有配置，修改后同名保存会覆盖
   - SoVITS 权重只列 `SoVITS_weights*/*.pth`，GPT 权重只列 `GPT_weights*/*.ckpt`，自动选中最新一个
